@@ -466,3 +466,17 @@ fn absent_platform_binding_is_wire_identical() {
     let v = verify_statement(&token, &opts(1_716_700_100)).unwrap();
     assert!(v.platform_binding.is_none());
 }
+
+/// The digest a verifier compares must be the SHA-256 of the exact claim
+/// string the app signs. Its separators were written as a literal line break
+/// inside a byte string, which a Windows checkout turns into CR LF, so the two
+/// disagreed on every Windows build (2026-10-17).
+#[test]
+fn the_claim_digest_is_the_hash_of_the_claim_content() {
+    use sha2::{Digest, Sha256};
+    for (user, key, eid) in [("tim", Some("04ab"), Some("e1")), ("tim", None, None), ("a", Some(""), None)] {
+        let content = mata_sign::iamhuman_claim_content(user, key, eid);
+        let want: [u8; 32] = Sha256::digest(content.as_bytes()).into();
+        assert_eq!(mata_sign::iamhuman_claim_digest(user, key, eid), want, "{content:?}");
+    }
+}

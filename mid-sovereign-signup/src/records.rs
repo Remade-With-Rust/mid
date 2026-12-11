@@ -604,7 +604,7 @@ pub enum RejectReason {
 }
 
 /// What happened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AuditKind {
     /// A code was issued.
@@ -649,6 +649,23 @@ pub enum AuditKind {
     /// A user's sessions were revoked (sign-out everywhere, deletion, or a
     /// replayed refresh token).
     SessionsRevoked,
+    /// A product flag was set on a DID by the service that runs the product.
+    ProductSet {
+        /// The product, e.g. `disco`.
+        product: String,
+        /// Its new value.
+        value: u8,
+    },
+    /// A record of the operator's own was kept on a user ([`UserRecord`]).
+    RecordSet {
+        /// The record's kind, e.g. `home` (`record_kind`: `kind` is the tag).
+        record_kind: String,
+    },
+    /// Such a record was removed.
+    RecordDeleted {
+        /// The record's kind.
+        record_kind: String,
+    },
 }
 
 /// One audit row. Carries ids and the address **index**, never the address
@@ -675,6 +692,113 @@ impl AuditEvent {
     pub fn key_prefix(tenant: &TenantId, at: u64) -> String {
         format!("audit/{tenant}/{at:020}/")
     }
+}
+
+// ─── Products ────────────────────────────────────────────────────────────────
+
+/// Longest product name, in bytes.
+pub const MAX_PRODUCT_LEN: usize = 32;
+
+/// Which of the operator's products a DID uses: one record per DID per tenant,
+/// beside the users. A flag is set only by the service that runs that product
+/// (`SIGNUP_PRODUCT_WRITERS`), never by the person, so it can be trusted as a
+/// record of use. Keyed by a peppered index of the DID; the DID itself is inside
+/// the sealed value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductRecord {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The DID the flags describe.
+    pub did: String,
+    /// Product name → its flag.
+    pub products: std::collections::BTreeMap<String, ProductFlag>,
+    /// The user this DID is linked to here, when one is (`User::linked_did`).
+    #[serde(default)]
+    pub user: Option<UserId>,
+    /// When the first flag was set (unix seconds).
+    pub created_at: u64,
+    /// When a flag last changed.
+    pub updated_at: u64,
+}
+
+/// One product's flag on a DID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductFlag {
+    /// 1 = uses the product, 0 = does not (any other value is the product's own).
+    pub value: u8,
+    /// The service DID that set it.
+    pub set_by: String,
+    /// When (unix seconds).
+    pub set_at: u64,
+}
+
+/// A product name: 1–32 of `a-z 0-9 _ -`.
+pub fn valid_product(name: &str) -> bool {
+    (1..=MAX_PRODUCT_LEN).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+// ─── Records ─────────────────────────────────────────────────────────────────
+
+/// Longest record kind, in bytes.
+pub const MAX_RECORD_KIND_LEN: usize = 32;
+/// Longest record id, in bytes.
+pub const MAX_RECORD_ID_LEN: usize = 128;
+/// Largest record value, serialised, in bytes.
+pub const MAX_RECORD_BYTES: usize = 64 * 1024;
+
+/// A record the operator's own services keep on a user, beside the user's
+/// metadata: one per `(kind, id)`, opaque JSON to the core. The writer seals
+/// whatever the dump must not show (the dump is plaintext). Deleted with the
+/// user. Audited as [`AuditKind::RecordSet`] and [`AuditKind::RecordDeleted`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserRecord {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The user it is kept on.
+    pub user: UserId,
+    /// What it is (`home`, ...): 1-32 of `a-z 0-9 _ -` ([`valid_record_kind`]).
+    pub kind: String,
+    /// The writer's id for it, unique per kind ([`valid_record_id`]).
+    pub id: String,
+    /// The value, as the writer keeps it.
+    pub value: serde_json::Value,
+    /// Unix seconds.
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+// `serde_json::Value` is `PartialEq` only (floats); a JSON value cannot
+// carry a NaN, so equality is reflexive here and the dump may stay `Eq`.
+impl Eq for UserRecord {}
+
+impl UserRecord {
+    /// Store key for a record.
+    pub fn key(tenant: &TenantId, user: &UserId, kind: &str, id: &str) -> String {
+        format!("rec/{tenant}/{user}/{kind}/{id}")
+    }
+
+    /// Key prefix of every record on a user.
+    pub fn user_prefix(tenant: &TenantId, user: &UserId) -> String {
+        format!("rec/{tenant}/{user}/")
+    }
+
+    /// Key prefix of a user's records of one kind.
+    pub fn kind_prefix(tenant: &TenantId, user: &UserId, kind: &str) -> String {
+        format!("rec/{tenant}/{user}/{kind}/")
+    }
+}
+
+/// A record kind: 1-32 of `a-z 0-9 _ -`.
+pub fn valid_record_kind(name: &str) -> bool {
+    (1..=MAX_RECORD_KIND_LEN).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+/// A record id: 1-128 of letters, digits, `-`, `_`, `.`, `:`.
+pub fn valid_record_id(id: &str) -> bool {
+    (1..=MAX_RECORD_ID_LEN).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
 // ─── Usernames ───────────────────────────────────────────────────────────────

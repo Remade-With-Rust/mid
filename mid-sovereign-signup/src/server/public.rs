@@ -383,13 +383,14 @@ async fn update_me<E: StoreEngine + 'static>(
     };
     let store = s.store.clone();
     let now = s.now();
+    let server_owned = s.cfg.server_owned_metadata_prefixes.clone();
     let out = blocking(move || -> Result<User, StoreError> {
         let mut u = user;
         if let Some(name) = username {
             u = store.set_username(&u.tenant, &u.id, name.as_deref(), now)?;
         }
         if let Some(m) = metadata {
-            u = store.set_own_metadata(&u.tenant, &u.id, m, now)?;
+            u = store.set_own_metadata(&u.tenant, &u.id, m, &server_owned, now)?;
         }
         Ok(u)
     })

@@ -52,13 +52,59 @@ impl std::error::Error for CanonicalizeError {}
 /// Prefer this over [`canonicalize_full`] for any signing or verification
 /// flow. `canonicalize_full` exists only for diagnostic / audit purposes.
 pub fn canonicalize_for_signing_unsigned(doc: &DidDocument) -> Result<Vec<u8>, CanonicalizeError> {
-    // Clone-and-strip rather than mutating the caller's value. The clone
-    // is cheap (Rc-free POD types) and keeps the signing path side-effect-
-    // free.
-    let mut stripped = doc.clone();
-    stripped.proof = None;
-    stripped.mata_attestation = None;
-    canonicalize_full(&stripped)
+    // The document without `proof` and `mataAttestation`, serialized from a
+    // borrowed view of its fields (both are skipped when `None`, so this is
+    // exactly the clone-and-strip form, without copying every key and string
+    // of the document first). `unsigned_view_covers_every_field` fails if a
+    // field is added to `DidDocument` and not here.
+    serde_jcs::to_string(&UnsignedView::of(doc))
+        .map(String::into_bytes)
+        .map_err(|e| CanonicalizeError::Serialize(e.to_string()))
+}
+
+/// [`DidDocument`] minus its two signature fields, by reference.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnsignedView<'a> {
+    id: &'a str,
+    controller: &'a str,
+    version: u32,
+    updated: &'a chrono::DateTime<chrono::Utc>,
+    pki_version: u32,
+    verification_method: &'a [crate::did::VerificationMethod],
+    #[serde(skip_serializing_if = "no_services")]
+    service: &'a [crate::did::ServiceEndpoint],
+}
+
+/// `skip_serializing_if` for the view's `service` (as `Vec::is_empty` on the document).
+fn no_services(s: &&[crate::did::ServiceEndpoint]) -> bool {
+    s.is_empty()
+}
+
+impl<'a> UnsignedView<'a> {
+    fn of(doc: &'a DidDocument) -> Self {
+        // Destructured, so a new field on `DidDocument` is a compile error here.
+        let DidDocument {
+            id,
+            controller,
+            version,
+            updated,
+            pki_version,
+            verification_method,
+            service,
+            proof: _,
+            mata_attestation: _,
+        } = doc;
+        Self {
+            id,
+            controller,
+            version: *version,
+            updated,
+            pki_version: *pki_version,
+            verification_method,
+            service,
+        }
+    }
 }
 
 /// Canonicalize the full DID document, including any `proof` /
@@ -73,6 +119,39 @@ pub fn canonicalize_full(doc: &DidDocument) -> Result<Vec<u8>, CanonicalizeError
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unsigned_view_covers_every_field() {
+        use crate::did::{DidProof, MataAttestation, ServiceEndpoint};
+        for (with_service, with_extras) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut doc = fixture_doc(with_extras);
+            if with_service {
+                doc.service.push(ServiceEndpoint {
+                    id: "#messaging".into(),
+                    type_: "MataInbox".into(),
+                    service_endpoint: "https://inbox.example/\u{e9}\"q".into(),
+                });
+            }
+            if with_extras {
+                doc.proof = Some(DidProof { type_: "t".into(), verification_method: "#root".into(), signature: "s".into() });
+                doc.mata_attestation = Some(MataAttestation {
+                    issuer: "mata".into(),
+                    issued: doc.updated,
+                    expires: doc.updated,
+                    kid: "k".into(),
+                    signature: "sig".into(),
+                });
+            }
+            let mut stripped = doc.clone();
+            stripped.proof = None;
+            stripped.mata_attestation = None;
+            assert_eq!(
+                canonicalize_for_signing_unsigned(&doc).unwrap(),
+                canonicalize_full(&stripped).unwrap(),
+                "service {with_service} extras {with_extras}"
+            );
+        }
+    }
+
     use super::*;
     use crate::did::{DidDocument, DidProof, VerificationMethod};
     use crate::JwkPublicKey;

@@ -12,6 +12,7 @@
 //! | `SIGNUP_CLIENT_IP_HEADER` | trusted proxy header with the client address (e.g. `fly-client-ip`) |
 //! | `SIGNUP_ISSUER` | the assertion audience/issuer name (default `mid-sovereign-signup`) |
 //! | `SIGNUP_BOOTSTRAP_TENANTS` | `id|Name|origin origin;id2|Name2|…` — created at boot if absent |
+//! | `SIGNUP_SERVER_OWNED_METADATA_PREFIXES` | comma-separated metadata key prefixes a user's `PATCH /users/me` cannot set, change or erase (the operator's services write them) |
 //! | `SIGNUP_BOOTSTRAP_WEBHOOKS` | `tenant|format|event,event|url;…` — endpoints kept in sync at boot (format `event` or `slack`); a URL may be a credential, so set it as a secret |
 
 use std::path::{Path, PathBuf};
@@ -310,6 +311,21 @@ impl DaemonEnv {
                     .collect()
             })
             .unwrap_or_default();
+        let mut product_writers = std::collections::BTreeMap::new();
+        for pair in get("SIGNUP_PRODUCT_WRITERS").unwrap_or_default().split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((product, did)) = pair.split_once('=') else {
+                return Err(format!("SIGNUP_PRODUCT_WRITERS: {pair:?} is not product=did"));
+            };
+            let (product, did) = (product.trim(), did.trim());
+            if !crate::records::valid_product(product) || did.is_empty() {
+                return Err(format!("SIGNUP_PRODUCT_WRITERS: {pair:?} is not product=did"));
+            }
+            product_writers.insert(product.to_string(), did.to_string());
+        }
         Ok(Self {
             bind: get("SIGNUP_BIND").unwrap_or_else(|| "0.0.0.0:8080".into()),
             db,
@@ -317,6 +333,10 @@ impl DaemonEnv {
             identity_secret,
             cfg: ServerConfig {
                 operators,
+                product_writers,
+                server_owned_metadata_prefixes: get("SIGNUP_SERVER_OWNED_METADATA_PREFIXES")
+                    .map(|v| v.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect())
+                    .unwrap_or_default(),
                 import_token,
                 client_ip_header: get("SIGNUP_CLIENT_IP_HEADER").map(|h| h.to_lowercase()),
                 assertion_audience: issuer.clone(),

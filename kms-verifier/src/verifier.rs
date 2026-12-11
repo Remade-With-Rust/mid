@@ -7,7 +7,7 @@ use kms_types::{
     is_valid_did, NonceEnvelope, RosterUpdate, SignedAssertion, VerifyError,
     ROSTER_SIGNED_AT_TOLERANCE_SECS,
 };
-use p256::ecdsa::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
+use p256::ecdsa::{Signature, VerifyingKey};
 
 use crate::{Clock, DidResolver, NonceGenerator, NonceStore, SystemClock, SystemNonceGenerator};
 
@@ -87,6 +87,7 @@ impl Verifier {
         &self.resolver
     }
 
+    /// Override the clock nonces are issued and checked against (tests).
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -219,8 +220,7 @@ impl Verifier {
             return Err(VerifyError::SignatureInvalid);
         }
         let canonical = env.canonical_bytes();
-        verifying_key
-            .verify_prehash(&canonical, &signature)
+        mata_ecdsa::verify_prehash(&verifying_key, &canonical, &signature)
             .map_err(|_| VerifyError::SignatureInvalid)?;
 
         // 8. Consume the nonce (atomic check-and-delete). This is the one
@@ -316,8 +316,7 @@ impl Verifier {
             return Err(VerifyError::SignatureInvalid);
         }
         let canonical = update.canonical_bytes();
-        verifying_key
-            .verify_prehash(&canonical, &signature)
+        mata_ecdsa::verify_prehash(&verifying_key, &canonical, &signature)
             .map_err(|_| VerifyError::SignatureInvalid)?;
 
         // 6. Freshness window. Done LAST so a slightly-stale signature
@@ -432,8 +431,7 @@ pub fn verify_genesis(
     if signature.normalize_s().is_some() {
         return Err(VerifyError::SignatureInvalid);
     }
-    verifying_key
-        .verify_prehash(&update.canonical_bytes(), &signature)
+    mata_ecdsa::verify_prehash(&verifying_key, &update.canonical_bytes(), &signature)
         .map_err(|_| VerifyError::SignatureInvalid)?;
 
     // 5. Freshness — the same 300 s window a roster update gets.

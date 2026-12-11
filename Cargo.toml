@@ -15,4 +15,5 @@ members = [
     "mata-sign",
     "mata-identity",
     "mata-cap",
+    "mata-ecdsa",
 ]

@@ -1,6 +1,6 @@
 [package]
 name = "mata-identity"
-version = "0.2.0"
+version = "0.2.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
 edition = "2021"
@@ -21,6 +21,12 @@ base64 = "0.22"
 # M2: HKDF-SHA256 for subordinate-key derivation (e.g. #encryption from vault key).
 hkdf = "0.12"
 sha2 = "0.10"
+# The signing primitive p256's `SigningKey` calls, used on the scalar directly
+# (`sign_with_private_key`); the same `ecdsa` p256 0.13 already builds.
+ecdsa = { version = "0.16", default-features = false, features = ["signing"] }
+# Verification through a precomputed generator table (verify-only: every input
+# is public). Accepts and rejects exactly what p256's verify does.
+mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.0" }
 # M2: RFC 8785 JSON Canonicalization Scheme — needed so DID documents hash
 # identically regardless of key ordering before being signed.
 serde_jcs = "0.1"
@@ -37,6 +43,8 @@ uuid = { version = "1", features = ["serde"] }
 # M4: base58btc encoding for entity DIDs (`did:mata:entity:<base58(pubkey)>`),
 # matching the per-company banking DID format. Same `bs58` crate the wallet uses.
 bs58 = "0.5"
+# ADR 0012: Home keys are wiped on drop. Already in the tree through p256.
+zeroize = "1"
 
 # WASM target needs getrandom's wasm_js feature so it can pull entropy from
 # crypto.getRandomValues() in the browser.

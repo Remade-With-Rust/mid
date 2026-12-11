@@ -76,19 +76,36 @@ pub fn referral_percent(metadata: &BTreeMap<String, Value>) -> f64 {
     .unwrap_or(DEFAULT_REFERRAL_PERCENT)
 }
 
+/// Whether a metadata key is server-owned under `server_owned`: its name is,
+/// or starts with, one of the prefixes.
+pub fn is_server_owned(key: &str, server_owned: &[String]) -> bool {
+    server_owned.iter().any(|p| !p.is_empty() && key.starts_with(p.as_str()))
+}
+
 /// The metadata to store when a user replaces their own: `incoming` with the
 /// protected keys taken from `existing`, plus `referred_by` recorded from
 /// `referral_code` when this is the first one, inside the window, and not the
 /// user's own name.
+///
+/// `server_owned` names key prefixes the operator's own services write (the
+/// deployment's `SIGNUP_SERVER_OWNED_METADATA_PREFIXES`): a user's update can
+/// neither set, change nor erase such a key, exactly as the referral keys.
 pub fn apply_own_metadata(
     existing: &BTreeMap<String, Value>,
     mut incoming: BTreeMap<String, Value>,
     own_username: Option<&str>,
     created_at: u64,
     now: u64,
+    server_owned: &[String],
 ) -> BTreeMap<String, Value> {
     incoming.remove(REFERRED_BY);
     incoming.remove(REFERRAL_PERCENT);
+    incoming.retain(|k, _| !is_server_owned(k, server_owned));
+    for (k, v) in existing {
+        if is_server_owned(k, server_owned) {
+            incoming.insert(k.clone(), v.clone());
+        }
+    }
     if let Some(p) = existing.get(REFERRAL_PERCENT) {
         incoming.insert(REFERRAL_PERCENT.to_string(), p.clone());
     }
@@ -123,24 +140,40 @@ mod tests {
 
     #[test]
     fn the_first_code_in_the_window_is_recorded_once() {
-        let got = apply_own_metadata(&m(json!({})), m(json!({"referral_code": " Alice "})), Some("bob"), 100, 200);
+        let got = apply_own_metadata(&m(json!({})), m(json!({"referral_code": " Alice "})), Some("bob"), 100, 200, &[]);
         assert_eq!(referred_by(&got).as_deref(), Some("Alice"));
         // Later attempts to change it, directly or by a new code, keep the first.
-        let again = apply_own_metadata(&got, m(json!({"referral_code": "eve", "referred_by": "eve"})), Some("bob"), 100, 300);
+        let again = apply_own_metadata(&got, m(json!({"referral_code": "eve", "referred_by": "eve"})), Some("bob"), 100, 300, &[]);
         assert_eq!(referred_by(&again).as_deref(), Some("Alice"));
     }
 
     #[test]
     fn no_self_referral_no_late_referral_no_forged_keys() {
-        let own = apply_own_metadata(&m(json!({})), m(json!({"referral_code": "BOB"})), Some("bob"), 0, 1);
+        let own = apply_own_metadata(&m(json!({})), m(json!({"referral_code": "BOB"})), Some("bob"), 0, 1, &[]);
         assert_eq!(referred_by(&own), None, "your own name");
-        let late = apply_own_metadata(&m(json!({})), m(json!({"referral_code": "alice"})), Some("bob"), 0, REFERRAL_WINDOW_SECS + 1);
+        let late = apply_own_metadata(&m(json!({})), m(json!({"referral_code": "alice"})), Some("bob"), 0, REFERRAL_WINDOW_SECS + 1, &[]);
         assert_eq!(referred_by(&late), None, "outside the sign-up window");
-        let forged = apply_own_metadata(&m(json!({})), m(json!({"referred_by": "alice", "referral_percent": 99})), Some("bob"), 0, 1);
+        let forged = apply_own_metadata(&m(json!({})), m(json!({"referred_by": "alice", "referral_percent": 99})), Some("bob"), 0, 1, &[]);
         assert_eq!(referred_by(&forged), None);
         assert_eq!(referral_percent(&forged), DEFAULT_REFERRAL_PERCENT, "a user cannot raise their own share");
-        let kept = apply_own_metadata(&m(json!({"referral_percent": 25.5})), m(json!({"referral_percent": 99})), Some("bob"), 0, 1);
+        let kept = apply_own_metadata(&m(json!({"referral_percent": 25.5})), m(json!({"referral_percent": 99})), Some("bob"), 0, 1, &[]);
         assert_eq!(referral_percent(&kept), 25.5, "the operator's value survives the user's update");
+    }
+
+    #[test]
+    fn server_owned_keys_survive_the_users_update_and_cannot_be_set_by_it() {
+        let owned = vec!["home_installer".to_string(), "home_boxes".to_string()];
+        let existing = m(json!({"home_installer": 1, "home_installer_count": 2, "display_name": "Bob"}));
+        // Erased, changed and forged keys all come back as they were.
+        let got = apply_own_metadata(&existing, m(json!({"display_name": "Robert", "home_installer_count": 99, "home_boxes_claimed": 5})), Some("bob"), 0, 1, &owned);
+        assert_eq!(got.get("display_name"), Some(&json!("Robert")));
+        assert_eq!(got.get("home_installer"), Some(&json!(1)), "an erased server-owned key comes back");
+        assert_eq!(got.get("home_installer_count"), Some(&json!(2)), "a changed one keeps the server's value");
+        assert_eq!(got.get("home_boxes_claimed"), None, "a forged one is dropped");
+        // Without the list nothing is protected but the referral keys.
+        let open = apply_own_metadata(&existing, m(json!({"home_installer_count": 99})), Some("bob"), 0, 1, &[]);
+        assert_eq!(open.get("home_installer_count"), Some(&json!(99)));
+        assert!(is_server_owned("home_installer_first_at", &owned) && !is_server_owned("home", &owned) && !is_server_owned("x", &[String::new()]));
     }
 
     #[test]

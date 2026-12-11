@@ -1,7 +1,3 @@
-### In The Wild with 5,063 Active Installs
-
-FREE RAG Converter Online -- <a href="https://RAGconverter.com">RAGconverter.com</a>
-
 # MATA mID
 
 **Permissionless, self-issued identity for Rust.** A user's identity is a keypair they

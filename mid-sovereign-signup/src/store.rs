@@ -65,8 +65,9 @@ use crate::flow::{self, StartOutcome, StartRequest, Verified, VerifyRequest};
 use crate::pepper::Pepper;
 use crate::policy::{Policy, RateWindow};
 use crate::records::{
-    normalize_username, AuditEvent, AuditKind, Challenge, ChallengeId, Tenant, TenantId,
-    TenantMember, User, UserId, WebhookEndpoint, WebhookFormat, WEBHOOK_EVENTS,
+    normalize_username, valid_product, AuditEvent, AuditKind, Challenge, ChallengeId, UserRecord,
+    ProductFlag, ProductRecord, Tenant, TenantId, TenantMember, User, UserId, WebhookEndpoint,
+    WebhookFormat, WEBHOOK_EVENTS,
 };
 use crate::seams::{Entropy, OsEntropy};
 
@@ -80,6 +81,8 @@ const C_AUDIT: &str = "signup_audit";
 const C_META: &str = "signup_meta";
 const C_SESSIONS: &str = "signup_sessions";
 const C_OUTBOX: &str = "signup_outbox";
+const C_PRODUCTS: &str = "signup_products";
+const C_RECORDS: &str = "signup_records";
 const META_AUDIT_SEQ: &str = "audit_seq";
 /// Above every key this store writes (all ASCII) — the open end of a prefix scan.
 const KEY_MAX: char = '\u{10FFFF}';
@@ -94,6 +97,7 @@ pub const KEK_FILE: &str = "signup.key";
 const DID_INDEX_DOMAIN: &[u8] = b"mid-sovereign-signup/did-index/v1\0";
 const CLIENT_INDEX_DOMAIN: &[u8] = b"mid-sovereign-signup/client-index/v1\0";
 const USERNAME_INDEX_DOMAIN: &[u8] = b"mid-sovereign-signup/username-index/v1\0";
+const PRODUCT_INDEX_DOMAIN: &[u8] = b"mid-sovereign-signup/product-index/v1\0";
 
 /// Deliveries abandoned after this many failed attempts (about 12 hours of
 /// exponential backoff, capped at one hour between tries).
@@ -463,6 +467,12 @@ pub struct SignupDump {
     /// Pending webhook deliveries.
     #[serde(default)]
     pub outbox: Vec<OutboxItem>,
+    /// Which products each DID uses.
+    #[serde(default)]
+    pub products: Vec<ProductRecord>,
+    /// The operator's own records on users.
+    #[serde(default)]
+    pub records: Vec<UserRecord>,
 }
 
 impl std::fmt::Debug for SignupDump {
@@ -477,6 +487,8 @@ impl std::fmt::Debug for SignupDump {
             .field("audit", &self.audit.len())
             .field("sessions", &self.sessions.len())
             .field("outbox", &self.outbox.len())
+            .field("products", &self.products.len())
+            .field("records", &self.records.len())
             .finish()
     }
 }
@@ -526,6 +538,8 @@ pub struct SignupStore<E: KvEngine> {
     meta: Collection<String, u64>,
     sessions: Collection<String, String>,
     outbox: Collection<String, String>,
+    products: Collection<String, String>,
+    records: Collection<String, String>,
 }
 
 impl<E: KvEngine> std::fmt::Debug for SignupStore<E> {
@@ -590,6 +604,8 @@ impl<E: KvEngine> SignupStore<E> {
         )?;
         let sessions = open(C_SESSIONS)?;
         let outbox = open(C_OUTBOX)?;
+        let products = open(C_PRODUCTS)?;
+        let records = open(C_RECORDS)?;
         let meta =
             Collection::open_or_create_with(&engine, keys, C_META, SCHEMA, Compression::Off)?;
         Ok(Self {
@@ -606,6 +622,8 @@ impl<E: KvEngine> SignupStore<E> {
             meta,
             sessions,
             outbox,
+            products,
+            records,
         })
     }
 
@@ -965,11 +983,16 @@ impl<E: KvEngine> SignupStore<E> {
     /// Replace a user's metadata **from the user themselves**: the referral
     /// keys are protected and `referred_by` is recorded at most once
     /// ([`crate::referrals::apply_own_metadata`]).
+    ///
+    /// `server_owned` names the key prefixes the operator's services own
+    /// ([`crate::referrals::is_server_owned`]); the user's update leaves them as
+    /// they are.
     pub fn set_own_metadata(
         &self,
         tenant: &TenantId,
         id: &UserId,
         incoming: std::collections::BTreeMap<String, serde_json::Value>,
+        server_owned: &[String],
         now: u64,
     ) -> Result<User> {
         let mut tx = self.engine.begin_write(Durability::Immediate)?;
@@ -980,6 +1003,7 @@ impl<E: KvEngine> SignupStore<E> {
             user.username.as_deref(),
             user.created_at,
             now,
+            server_owned,
         );
         put_json(&self.users, &mut tx, &User::key(tenant, id), &user)?;
         self.append_audit(&mut tx, &[user_event(now, &user, AuditKind::UserUpdated)])?;
@@ -1097,6 +1121,77 @@ impl<E: KvEngine> SignupStore<E> {
         Ok(user)
     }
 
+    /// Set one product flag on a DID, for the service that runs the product.
+    /// Creates the DID's record on its first flag; a flag set again to the same
+    /// value writes nothing. Links the record to the user this DID is linked to,
+    /// when there is one. Audited as [`AuditKind::ProductSet`].
+    pub fn set_product(
+        &self,
+        tenant: &TenantId,
+        did: &str,
+        product: &str,
+        value: u8,
+        set_by: &str,
+        now: u64,
+    ) -> Result<ProductRecord> {
+        let did = did.trim();
+        if did.is_empty() || !valid_product(product) {
+            return Err(StoreError::InvalidConfig(format!("not a product flag: {product:?} on {did:?}")));
+        }
+        let mut tx = self.engine.begin_write(Durability::Immediate)?;
+        if get_json::<Tenant>(&self.tenants, &tx, &Tenant::key(tenant))?.is_none() {
+            return Err(StoreError::UnknownTenant(tenant.clone()));
+        }
+        let key = self.product_key(tenant, did);
+        let user = match self.index.get(&tx, &self.did_key(tenant, did))? {
+            Some(id) => Some(UserId::parse(&id).map_err(|e| corrupt("user-did", e))?),
+            None => None,
+        };
+        let mut rec: ProductRecord = get_json(&self.products, &tx, &key)?.unwrap_or(ProductRecord {
+            tenant: tenant.clone(),
+            did: did.to_string(),
+            products: Default::default(),
+            user: None,
+            created_at: now,
+            updated_at: now,
+        });
+        if rec.products.get(product).map(|f| f.value) == Some(value) && rec.user == user {
+            return Ok(rec);
+        }
+        rec.products.insert(
+            product.to_string(),
+            ProductFlag { value, set_by: set_by.to_string(), set_at: now },
+        );
+        rec.user = user.clone();
+        rec.updated_at = now;
+        put_json(&self.products, &mut tx, &key, &rec)?;
+        self.append_audit(
+            &mut tx,
+            &[AuditEvent {
+                at: now,
+                tenant: tenant.clone(),
+                kind: AuditKind::ProductSet { product: product.to_string(), value },
+                user,
+                challenge: None,
+                email_idx: None,
+            }],
+        )?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// The products one DID uses here, if any flag was ever set.
+    pub fn product_record(&self, tenant: &TenantId, did: &str) -> Result<Option<ProductRecord>> {
+        let tx = self.engine.begin_read()?;
+        get_json(&self.products, &tx, &self.product_key(tenant, did))
+    }
+
+    /// Every DID's products in a tenant.
+    pub fn product_records(&self, tenant: &TenantId) -> Result<Vec<ProductRecord>> {
+        let tx = self.engine.begin_read()?;
+        Ok(values(scan_json(&self.products, &tx, &format!("product/{tenant}/"))?))
+    }
+
     /// Remove a user's DID link, returning the DID it had.
     pub fn unlink_did(&self, tenant: &TenantId, id: &UserId, now: u64) -> Result<Option<String>> {
         let mut tx = self.engine.begin_write(Durability::Immediate)?;
@@ -1130,12 +1225,92 @@ impl<E: KvEngine> SignupStore<E> {
                 .delete(&mut tx, &self.username_key(tenant, name))?;
         }
         self.revoke_user_sessions_in(&mut tx, tenant, id)?;
+        self.delete_user_records_in(&mut tx, tenant, id)?;
         let seq = self.append_audit(&mut tx, &[user_event(now, &user, AuditKind::UserDeleted)])?;
         if let Some(t) = self.tenant_in(&tx, tenant)? {
             self.enqueue_in(&mut tx, &t, "user.deleted", &user, seq, now)?;
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    // ── records: the operator's own, on a user ───────────────────────────
+
+    /// Keep (or replace) a record of `kind`/`id` on a user ([`UserRecord`]).
+    /// The user must exist; the value is at most [`MAX_RECORD_BYTES`]
+    /// serialised. A replaced record keeps its `created_at`. Audited.
+    pub fn put_user_record(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        kind: &str,
+        id: &str,
+        value: serde_json::Value,
+        now: u64,
+    ) -> Result<UserRecord> {
+        if !crate::records::valid_record_kind(kind) || !crate::records::valid_record_id(id) {
+            return Err(StoreError::InvalidConfig(format!("not a record: {kind:?}/{id:?}")));
+        }
+        let size = serde_json::to_vec(&value).map(|b| b.len()).unwrap_or(usize::MAX);
+        if size > crate::records::MAX_RECORD_BYTES {
+            return Err(StoreError::InvalidConfig(format!("record {kind:?}/{id:?} is {size} bytes; the most is {}", crate::records::MAX_RECORD_BYTES)));
+        }
+        let mut tx = self.engine.begin_write(Durability::Immediate)?;
+        let u = self.user_in(&tx, tenant, user)?;
+        let key = UserRecord::key(tenant, user, kind, id);
+        let existing: Option<UserRecord> = get_json(&self.records, &tx, &key)?;
+        let rec = UserRecord {
+            tenant: tenant.clone(),
+            user: user.clone(),
+            kind: kind.to_string(),
+            id: id.to_string(),
+            value,
+            created_at: existing.map(|e| e.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+        put_json(&self.records, &mut tx, &key, &rec)?;
+        self.append_audit(&mut tx, &[user_event(now, &u, AuditKind::RecordSet { record_kind: kind.to_string() })])?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// One record on a user.
+    pub fn user_record(&self, tenant: &TenantId, user: &UserId, kind: &str, id: &str) -> Result<Option<UserRecord>> {
+        let tx = self.engine.begin_read()?;
+        get_json(&self.records, &tx, &UserRecord::key(tenant, user, kind, id))
+    }
+
+    /// A user's records of one kind, in id order.
+    pub fn user_records(&self, tenant: &TenantId, user: &UserId, kind: &str) -> Result<Vec<UserRecord>> {
+        let tx = self.engine.begin_read()?;
+        let prefix = UserRecord::kind_prefix(tenant, user, kind);
+        Ok(values(scan_json(&self.records, &tx, &prefix)?))
+    }
+
+    /// Remove one record. Returns whether it existed. Audited when it did.
+    pub fn delete_user_record(&self, tenant: &TenantId, user: &UserId, kind: &str, id: &str, now: u64) -> Result<bool> {
+        let mut tx = self.engine.begin_write(Durability::Immediate)?;
+        let key = UserRecord::key(tenant, user, kind, id);
+        if get_json::<UserRecord>(&self.records, &tx, &key)?.is_none() {
+            return Ok(false);
+        }
+        self.records.delete(&mut tx, &key)?;
+        if let Some(u) = get_json::<User>(&self.users, &tx, &User::key(tenant, user))? {
+            self.append_audit(&mut tx, &[user_event(now, &u, AuditKind::RecordDeleted { record_kind: kind.to_string() })])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Every record on a user, inside the caller's transaction (the user's deletion).
+    fn delete_user_records_in(&self, tx: &mut impl WriteTx, tenant: &TenantId, user: &UserId) -> Result<usize> {
+        let prefix = UserRecord::user_prefix(tenant, user);
+        let rows = self.records.range(tx, &prefix, &format!("{prefix}{KEY_MAX}"))?;
+        let n = rows.len();
+        for (key, _) in rows {
+            self.records.delete(tx, &key)?;
+        }
+        Ok(n)
     }
 
     /// Bring in a user from another system **keeping its id** (the migration
@@ -1731,6 +1906,8 @@ impl<E: KvEngine> SignupStore<E> {
             audit,
             sessions: values(scan_json(&self.sessions, &tx, "session/")?),
             outbox: values(scan_json(&self.outbox, &tx, "outbox/")?),
+            products: values(scan_json(&self.products, &tx, "product/")?),
+            records: values(scan_json(&self.records, &tx, "rec/")?),
         })
     }
 
@@ -1837,6 +2014,12 @@ impl<E: KvEngine> SignupStore<E> {
             put_json(&self.sessions, &mut tx, &session_key(&rec.token_hash), rec)?;
             self.index
                 .put(&mut tx, &refresh_key(&rec.refresh_hash), &rec.token_hash)?;
+        }
+        for rec in &dump.products {
+            put_json(&self.products, &mut tx, &self.product_key(&rec.tenant, &rec.did), rec)?;
+        }
+        for rec in &dump.records {
+            put_json(&self.records, &mut tx, &UserRecord::key(&rec.tenant, &rec.user, &rec.kind, &rec.id), rec)?;
         }
         for item in &dump.outbox {
             put_json(&self.outbox, &mut tx, &outbox_key(&item.id), item)?;
@@ -2264,6 +2447,13 @@ impl<E: KvEngine> SignupStore<E> {
             put_json(&self.outbox, tx, &outbox_key(&item.id), &item)?;
         }
         Ok(())
+    }
+
+    fn product_key(&self, tenant: &TenantId, did: &str) -> String {
+        format!(
+            "product/{tenant}/{}",
+            scoped_index(&self.pepper, PRODUCT_INDEX_DOMAIN, tenant, did.trim())
+        )
     }
 
     fn did_key(&self, tenant: &TenantId, did: &str) -> String {

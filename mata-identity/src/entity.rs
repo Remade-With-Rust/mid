@@ -17,11 +17,10 @@
 //! require re-deriving the entity key or re-issuing the v1 proof.
 
 use p256::ecdsa::SigningKey;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    derive_subordinate_key, sign_with_private_key, verify_signature_sec1, IdentityError,
+    derive_subordinate_key, sign_with_private_key, IdentityError,
 };
 
 /// Current control-proof format version. Bump only with a migration story; v1
@@ -105,6 +104,29 @@ fn canonical_statement(
     version: u32,
     created_at_unix_ms: i64,
 ) -> Result<Vec<u8>, IdentityError> {
+    // The statement has four fixed keys, so their RFC 8785 order is fixed too
+    // (controller_did < created_at_unix_ms < entity_did < version) and the
+    // object can be written straight out; serde_jcs collected and sorted the
+    // entries at run time. Strings go through serde_json's escaper, which
+    // escapes exactly what JCS does. Integers beyond 2^53, where JCS formats
+    // numbers as an IEEE double would, keep the general path. Byte-identical,
+    // pinned against serde_jcs by `the_statement_is_byte_identical_to_serde_jcs`.
+    const SAFE: u64 = 1 << 53;
+    if created_at_unix_ms.unsigned_abs() <= SAFE {
+        use std::io::Write as _;
+        let mut out = Vec::with_capacity(72 + controller_did.len() + entity_did.len());
+        let written = (|| -> Result<(), serde_json::Error> {
+            out.extend_from_slice(b"{\"controller_did\":");
+            serde_json::to_writer(&mut out, controller_did)?;
+            let _ = write!(out, ",\"created_at_unix_ms\":{created_at_unix_ms},\"entity_did\":");
+            serde_json::to_writer(&mut out, entity_did)?;
+            let _ = write!(out, ",\"version\":{version}}}");
+            Ok(())
+        })();
+        if written.is_ok() {
+            return Ok(out);
+        }
+    }
     let stmt = ControlStatement { controller_did, entity_did, version, created_at_unix_ms };
     serde_jcs::to_string(&stmt)
         .map(String::into_bytes)
@@ -173,11 +195,50 @@ pub fn verify_control_proof(
     let der = URL_SAFE_NO_PAD
         .decode(proof.signature_b64.as_bytes())
         .map_err(|_| IdentityError::InvalidSignature)?;
-    verify_signature_sec1(controller_root_pubkey_sec1, &canonical, &der)
+    // A proof is presented on every request that acts for the company.
+    crate::verify_signature_sec1_remembered(controller_root_pubkey_sec1, &canonical, &der)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_statement_is_byte_identical_to_serde_jcs() {
+        let mut texts: Vec<String> = (0u32..0x80).map(|c| format!("did:mata:{}x", char::from_u32(c).unwrap())).collect();
+        texts.extend(["", "plain", "quote\"back\\slash", "é ü ß 中文 🦀", "\u{2028}\u{2029}\u{7f}\u{ff}", "/slash"].map(String::from));
+        let times = [0i64, 1, -1, 1_788_470_400_000, (1i64 << 53), -(1i64 << 53), (1i64 << 53) + 1, i64::MAX, i64::MIN];
+        for (i, a) in texts.iter().enumerate() {
+            let b = &texts[(i * 7 + 3) % texts.len()];
+            for t in times {
+                for v in [0u32, 3, u32::MAX] {
+                    let stmt = super::ControlStatement { controller_did: a, entity_did: b, version: v, created_at_unix_ms: t };
+                    let want = serde_jcs::to_string(&stmt).unwrap().into_bytes();
+                    assert_eq!(super::canonical_statement(a, b, v, t).unwrap(), want, "{a:?} {b:?} {t} {v}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_remembered_proof_admits_only_its_exact_bytes() {
+        let (sk, pk) = crate::keypair_from_scalar_bytes(&[5u8; 32]).unwrap();
+        let (_, other_pk) = crate::keypair_from_scalar_bytes(&[6u8; 32]).unwrap();
+        let p = super::build_control_proof(&sk, "did:mata:ctl", "did:mata:ent", 42).unwrap();
+        super::verify_control_proof(&p, &pk).unwrap();
+        super::verify_control_proof(&p, &pk).unwrap();
+        assert!(super::verify_control_proof(&p, &other_pk).is_err(), "another key");
+        for f in 0..4 {
+            let mut q = p.clone();
+            match f {
+                0 => q.created_at_unix_ms += 1,
+                1 => q.entity_did.push('x'),
+                2 => q.controller_did.push('x'),
+                _ => q.version += 1,
+            }
+            assert!(super::verify_control_proof(&q, &pk).is_err(), "field {f}");
+        }
+        super::verify_control_proof(&p, &pk).unwrap();
+    }
+
     use super::*;
     use crate::keypair_from_scalar_bytes;
 

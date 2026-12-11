@@ -28,17 +28,85 @@ use crate::error::VerifyError;
 /// (legacy UUID-shaped DIDs from kms-types, malformed bytes, wrong
 /// length) is rejected.
 pub fn pubkey_from_did(did: &str) -> Result<VerifyingKey, VerifyError> {
+    point_for_did(&key_bytes_from_did(did)?, did)
+}
+
+/// The 33 SEC1-compressed bytes a `did:mata:` names, before they are decoded
+/// to a curve point (which costs a square root). Same errors as
+/// [`pubkey_from_did`] for everything but an off-curve key.
+pub(crate) fn key_bytes_from_did(did: &str) -> Result<[u8; 33], VerifyError> {
     let suffix = did
         .strip_prefix("did:mata:")
         .ok_or_else(|| VerifyError::MalformedDid { did: did.to_string() })?;
-    let bytes = bs58::decode(suffix)
-        .into_vec()
-        .map_err(|_| VerifyError::MalformedDid { did: did.to_string() })?;
-    if bytes.len() != 33 {
-        return Err(VerifyError::MalformedDid { did: did.to_string() });
+    key33_remembered(suffix).ok_or_else(|| VerifyError::MalformedDid { did: did.to_string() })
+}
+
+/// [`key33_from_base58`], remembered by the string. Base58 decoding is
+/// quadratic in the length, and a verifier decodes the same few DIDs and
+/// device keys on every token (two per statement: the signer's DID, the
+/// device's multibase). A pure function of the string, and only keys that
+/// decoded are kept, so a hit returns exactly what decoding would. Bounded
+/// like [`decoded_point`]: cleared at the cap and refilled.
+fn key33_remembered(s: &str) -> Option<[u8; 33]> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    const CAP: usize = 4096;
+    static KEYS: OnceLock<Mutex<HashMap<String, [u8; 33]>>> = OnceLock::new();
+    let keys = KEYS.get_or_init(Default::default);
+    if let Some(k) = keys.lock().ok().and_then(|m| m.get(s).copied()) {
+        return Some(k);
     }
-    VerifyingKey::from_sec1_bytes(&bytes)
-        .map_err(|_| VerifyError::MalformedDid { did: did.to_string() })
+    let k = key33_from_base58(s)?;
+    if let Ok(mut m) = keys.lock() {
+        if m.len() >= CAP {
+            m.clear();
+        }
+        m.insert(s.to_string(), k);
+    }
+    Some(k)
+}
+
+/// Base58 that is exactly 33 bytes (a compressed SEC1 key), decoded straight
+/// into the array: anything longer overflows it and is refused, anything
+/// shorter is refused by length.
+fn key33_from_base58(s: &str) -> Option<[u8; 33]> {
+    let mut out = [0u8; 33];
+    match bs58::decode(s).onto(&mut out[..]) {
+        Ok(33) => Some(out),
+        _ => None,
+    }
+}
+
+/// The point behind [`key_bytes_from_did`]'s bytes.
+pub(crate) fn point_for_did(bytes: &[u8; 33], did: &str) -> Result<VerifyingKey, VerifyError> {
+    decoded_point(bytes).ok_or_else(|| VerifyError::MalformedDid { did: did.to_string() })
+}
+
+/// Compressed SEC1 bytes to a verifying key, remembered.
+///
+/// Decompressing a P-256 key takes a field square root, and a relying party
+/// decompresses the same few device keys on every sign-in (the current
+/// device's key for the JWS, the roster signers' keys). Decoding is a pure
+/// function of the 33 bytes, and only keys that decoded are kept, so a hit
+/// returns exactly what decoding would. Bounded like the signature set in
+/// `checks`: cleared at the cap and refilled.
+fn decoded_point(bytes: &[u8; 33]) -> Option<VerifyingKey> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    const CAP: usize = 4096;
+    static POINTS: OnceLock<Mutex<HashMap<[u8; 33], VerifyingKey>>> = OnceLock::new();
+    let points = POINTS.get_or_init(Default::default);
+    if let Some(k) = points.lock().ok().and_then(|m| m.get(bytes).copied()) {
+        return Some(k);
+    }
+    let key = VerifyingKey::from_sec1_bytes(bytes).ok()?;
+    if let Ok(mut m) = points.lock() {
+        if m.len() >= CAP {
+            m.clear();
+        }
+        m.insert(*bytes, key);
+    }
+    Some(key)
 }
 
 /// Decode a verification method's `publicKeyMultibase` field to a
@@ -49,17 +117,22 @@ pub fn pubkey_from_did(did: &str) -> Result<VerifyingKey, VerifyError> {
 /// error reporting — if decoding fails, the error names which VM was
 /// at fault so an RP debugging a forged response can correlate.
 pub fn pubkey_from_multibase(mb: &str, vm_id: &str) -> Result<VerifyingKey, VerifyError> {
+    point_for_vm(&key_bytes_from_multibase(mb, vm_id)?, vm_id)
+}
+
+/// The 33 SEC1-compressed bytes a `publicKeyMultibase` holds, before they are
+/// decoded to a curve point. Same errors as [`pubkey_from_multibase`] for
+/// everything but an off-curve key.
+pub(crate) fn key_bytes_from_multibase(mb: &str, vm_id: &str) -> Result<[u8; 33], VerifyError> {
     let suffix = mb
         .strip_prefix('z')
         .ok_or_else(|| VerifyError::MalformedVmPubkey { vm_id: vm_id.to_string() })?;
-    let bytes = bs58::decode(suffix)
-        .into_vec()
-        .map_err(|_| VerifyError::MalformedVmPubkey { vm_id: vm_id.to_string() })?;
-    if bytes.len() != 33 {
-        return Err(VerifyError::MalformedVmPubkey { vm_id: vm_id.to_string() });
-    }
-    VerifyingKey::from_sec1_bytes(&bytes)
-        .map_err(|_| VerifyError::MalformedVmPubkey { vm_id: vm_id.to_string() })
+    key33_remembered(suffix).ok_or_else(|| VerifyError::MalformedVmPubkey { vm_id: vm_id.to_string() })
+}
+
+/// The point behind [`key_bytes_from_multibase`]'s bytes.
+pub(crate) fn point_for_vm(bytes: &[u8; 33], vm_id: &str) -> Result<VerifyingKey, VerifyError> {
+    decoded_point(bytes).ok_or_else(|| VerifyError::MalformedVmPubkey { vm_id: vm_id.to_string() })
 }
 
 /// Encode a P-256 verifying key as the DID's base58 suffix. Used in test
@@ -87,6 +160,30 @@ mod tests {
     use super::*;
     use p256::ecdsa::SigningKey;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn key33_decoding_matches_decoding_to_a_vec() {
+        let old = |s: &str| -> Option<[u8; 33]> { bs58::decode(s).into_vec().ok()?.try_into().ok() };
+        let mut cases: Vec<String> = Vec::new();
+        for len in [0usize, 1, 32, 33, 34, 40] {
+            for fill in [0u8, 1, 0x7f, 0xff] {
+                let mut v = vec![fill; len];
+                if len > 2 {
+                    v[0] = 0; // leading zero bytes encode as '1's
+                    v[1] = 0;
+                }
+                cases.push(bs58::encode(&v).into_string());
+            }
+        }
+        cases.extend(["", "0OIl", "zzzz", "1111111111111111111111111111111111"].map(String::from));
+        for c in &cases {
+            assert_eq!(key33_from_base58(c), old(c), "{c:?}");
+            // Remembered: the same answer the first time and every time after.
+            assert_eq!(key33_remembered(c), old(c), "{c:?}");
+            assert_eq!(key33_remembered(c), old(c), "{c:?} again");
+        }
+        assert!(cases.iter().any(|c| key33_from_base58(c).is_some()), "some 33-byte keys decode");
+    }
 
     /// Deterministic test keypair (matches mid-issuer's test helper pattern).
     fn test_key(seed: &str) -> SigningKey {

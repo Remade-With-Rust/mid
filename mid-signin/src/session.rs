@@ -67,7 +67,7 @@ pub struct RpSession {
 }
 
 impl RpSession {
-    fn from_verified(verified: VerifiedMid) -> Self {
+    pub(crate) fn from_verified(verified: VerifiedMid) -> Self {
         Self {
             did: verified.did,
             claims: verified.claims,

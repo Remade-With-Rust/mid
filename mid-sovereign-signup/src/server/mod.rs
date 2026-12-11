@@ -123,6 +123,9 @@ pub struct ServerConfig {
     /// DIDs holding `signup:operator` (create tenants, set members, read
     /// anything).
     pub operators: Vec<String>,
+    /// Product name → the one service DID that may set that product's flag on
+    /// a DID (`SIGNUP_PRODUCT_WRITERS`, `disco=did:…,ironbank=did:…`).
+    pub product_writers: std::collections::BTreeMap<String, String>,
     /// Opens `POST /v1/import` while set (≥ 32 characters). `None` = the door
     /// does not exist.
     pub import_token: Option<String>,
@@ -138,6 +141,11 @@ pub struct ServerConfig {
     /// Seconds after a first sign-up before the welcome email is sent (the
     /// client sets the username right after verify; the welcome greets it).
     pub welcome_delay_secs: u64,
+    /// Metadata key prefixes the operator's own services write
+    /// (`SIGNUP_SERVER_OWNED_METADATA_PREFIXES`, comma-separated). A user's
+    /// `PATCH /users/me` can neither set, change nor erase such a key
+    /// ([`crate::referrals::is_server_owned`]).
+    pub server_owned_metadata_prefixes: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -145,12 +153,14 @@ impl Default for ServerConfig {
         Self {
             session_ttl: SessionTtl::DEFAULT,
             operators: Vec::new(),
+            product_writers: Default::default(),
             import_token: None,
             client_ip_header: None,
             assertion_audience: "mid-sovereign-signup".into(),
             assertion_issuer: "mid-sovereign-signup".into(),
             land_on_verify: true,
             welcome_delay_secs: 20,
+            server_owned_metadata_prefixes: Vec::new(),
         }
     }
 }
@@ -523,8 +533,21 @@ pub async fn serve<E: StoreEngine + 'static>(
     listener: tokio::net::TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    serve_with(server, listener, shutdown, Router::new()).await
+}
+
+/// [`serve`], with a deployment's own routes merged beside this crate's: the
+/// way a proprietary layer adds an endpoint without a fork. `extra` is a
+/// finished router (its own state applied); it sits outside the tenant gate,
+/// so it answers its own CORS and authenticates its own callers.
+pub async fn serve_with<E: StoreEngine + 'static>(
+    server: Arc<Server<E>>,
+    listener: tokio::net::TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    extra: Router,
+) -> std::io::Result<()> {
     let workers = spawn_workers(server.clone());
-    let app = router(server.clone());
+    let app = router(server.clone()).merge(extra);
     let result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),

@@ -51,13 +51,25 @@ pub const PURPOSE_ENCRYPTION: &str = "encryption";
 /// This function uses only `hkdf` + `sha2`, both pure-Rust. Output is byte-
 /// identical on native, WASM, iOS, and Android — verified in tests.
 pub fn derive_subordinate_key(vault_key: &[u8], purpose: &str) -> [u8; 32] {
-    let info = format!("MATA-PKI-v1/{purpose}");
-    let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), vault_key);
+    expand(&extract(vault_key), purpose)
+}
+
+/// HKDF-Extract of `ikm` under the protocol salt: the half of
+/// [`derive_subordinate_key`] that depends only on the key, so several
+/// purposes under one key extract once.
+pub(crate) fn extract(ikm: &[u8]) -> Hkdf<Sha256> {
+    Hkdf::<Sha256>::new(Some(HKDF_SALT), ikm)
+}
+
+/// HKDF-Expand to 32 bytes with the info `MATA-PKI-v1/<purpose>`, passed in
+/// two parts (HKDF reads the info as their concatenation), so no string is
+/// built per derivation.
+pub(crate) fn expand(hk: &Hkdf<Sha256>, purpose: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     // HKDF expand to 32 bytes never fails for SHA-256 (max output is 8160
     // bytes per RFC 5869). `expect` is appropriate here — failure would
     // indicate a programming error in the `hkdf` crate.
-    hk.expand(info.as_bytes(), &mut out)
+    hk.expand_multi_info(&[b"MATA-PKI-v1/", purpose.as_bytes()], &mut out)
         .expect("HKDF-SHA256 expand to 32 bytes is always within max output length");
     out
 }

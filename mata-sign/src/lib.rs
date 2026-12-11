@@ -309,6 +309,54 @@ pub fn sign_statement(
     Ok(build_jws_compact(&payload_json, signer)?)
 }
 
+/// The genesis roster's self-signature, signed once per roster per process.
+///
+/// A single-device identity's genesis roster is the same bytes on every call
+/// (the DID, its one verification method, a fixed `signed_at`), so with
+/// RFC 6979 signing the self-signature is the same bytes too -- and it was
+/// being recomputed, one ECDSA signing, on every statement (for the signup
+/// service: every verify and every attestation).
+///
+/// **Why remembering it is sound.** The key is the hash of the canonical
+/// roster, which binds the DID, the verification method and its public key.
+/// A signature is remembered only after it verifies under the key that
+/// roster names, so an entry is always a valid signature by that key over
+/// exactly that roster -- public data, embedded in every token the identity
+/// issues. A signer whose key is not the roster's produces a signature that
+/// does not verify; it is returned as before (the statement then fails
+/// verification, as it always did) and never remembered. Bounded: cleared at
+/// the cap and refilled.
+fn genesis_self_signature(
+    prehash: &[u8; 32],
+    multibase: &str,
+    vm_id: &str,
+    signer: &dyn DeviceSigner,
+) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    const CAP: usize = 1024;
+    static SIGNED: OnceLock<Mutex<HashMap<[u8; 32], String>>> = OnceLock::new();
+    let signed = SIGNED.get_or_init(Default::default);
+    if let Some(sig) = signed.lock().ok().and_then(|m| m.get(prehash).cloned()) {
+        return sig;
+    }
+    let raw = signer.sign_prehash(prehash);
+    let encoded = URL_SAFE_NO_PAD.encode(raw);
+    let verifies = mid_verify::pubkey_from_multibase(multibase, vm_id)
+        .ok()
+        .zip(p256::ecdsa::Signature::from_slice(&raw).ok())
+        .is_some_and(|(key, sig)| mata_ecdsa::verify_prehash(&key, prehash, &sig).is_ok());
+    if verifies {
+        if let Ok(mut m) = signed.lock() {
+            if m.len() >= CAP {
+                m.clear();
+            }
+            m.insert(*prehash, encoded.clone());
+        }
+    }
+    encoded
+}
+
 /// Sign content as a **single-device** identity whose only key is `signer`,
 /// constructing the genesis roster on the fly and self-signing it.
 ///
@@ -352,7 +400,7 @@ pub fn sign_single_device(
     // same `signer` produces the self-signature the DID-recovered key verifies.
     let canonical = mid_issuer::canonical::genesis_canonical_bytes(&genesis);
     let prehash: [u8; 32] = Sha256::digest(&canonical).into();
-    genesis.self_signed_by_genesis_key = URL_SAFE_NO_PAD.encode(signer.sign_prehash(&prehash));
+    genesis.self_signed_by_genesis_key = genesis_self_signature(&prehash, multibase, &vm_id, signer);
 
     let snapshot = IdentitySnapshot {
         did: did.to_string(),
@@ -414,6 +462,67 @@ pub fn iamhuman_post_id(content: &str, platform: Option<&str>) -> String {
     bs58::encode(digest).into_string()
 }
 
+/// [`iamhuman_post_id`] for unbound content (no platform) whose SHA-256 the
+/// caller already holds: a verified statement's `content_hash`, once
+/// [`VerifiedStatement::matches_content`] has passed. The v1 address is that
+/// digest in base58, so the content need not be hashed again. A
+/// platform-bound (v2) address hashes the platform in and needs the content.
+pub fn iamhuman_post_id_v1_from_hash(content_hash: &[u8; 32]) -> String {
+    bs58::encode(content_hash).into_string()
+}
+
+/// The content an IAMHUMAN username claim signs when it also publishes keys:
+/// `username ‖ LF ‖ encryption_pubkey_sec1 ‖ LF ‖ iroh_endpoint_id`, an
+/// absent value as empty. A claim signing only `username` (every claim before
+/// this) covered neither key: whoever held a claim token for its five minutes
+/// could re-post it with their own `#encryption` key, and owners would then
+/// seal guardian shares to them. Shared by `iamhuman-host` and the app, so the
+/// two can never drift.
+pub fn iamhuman_claim_content(
+    username: &str,
+    encryption_pubkey_sec1: Option<&str>,
+    iroh_endpoint_id: Option<&str>,
+) -> String {
+    format!(
+        "{username}\n{}\n{}",
+        encryption_pubkey_sec1.unwrap_or(""),
+        iroh_endpoint_id.unwrap_or("")
+    )
+}
+
+/// The `mata-sign` context of an IAMHUMAN handle re-key statement.
+pub const IAMHUMAN_REKEY_CONTEXT: &str = "iamhuman-username-rekey";
+
+/// What the identity a handle is bound to signs to hand the handle to
+/// `new_did`: `rekey ‖ LF ‖ username ‖ LF ‖ new_did`.
+///
+/// An account's root moved when roots became derived from the vault key (ADR
+/// 0011): the old, random root is kept as a retired root, and every handle it
+/// had claimed stayed bound to it, so the account's own new identity was
+/// refused under its own handle. The retired key signs this; the new identity
+/// signs an ordinary claim; the host needs both. Shared by `iamhuman-host` and
+/// the app, so the two can never drift.
+pub fn iamhuman_rekey_content(username: &str, new_did: &str) -> String {
+    format!("rekey\n{username}\n{new_did}")
+}
+
+/// SHA-256 of [`iamhuman_claim_content`], hashed in pieces: what a verifier
+/// compares with a claim's committed `content_hash`, without building the
+/// string to hash it.
+pub fn iamhuman_claim_digest(
+    username: &str,
+    encryption_pubkey_sec1: Option<&str>,
+    iroh_endpoint_id: Option<&str>,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(username.as_bytes());
+    h.update(b"\n");
+    h.update(encryption_pubkey_sec1.unwrap_or("").as_bytes());
+    h.update(b"\n");
+    h.update(iroh_endpoint_id.unwrap_or("").as_bytes());
+    h.finalize().into()
+}
+
 // ─── Verify ──────────────────────────────────────────────────────────────────
 
 /// Verifier-supplied policy for [`verify_statement`].
@@ -443,6 +552,13 @@ pub struct VerifiedStatement {
     pub content_type: String,
     /// The head roster version (monotonic; rollback-detection signal).
     pub current_version: u64,
+    /// The hash of the signer's genesis roster: what a verifier that keeps the
+    /// signer's roster anchor (`mid_signin::check_against_anchor`) pins.
+    pub genesis_roster_hash: [u8; 32],
+    /// `(version, hash)` of every roster the statement carries, genesis first
+    /// and head last (as `mid_verify::VerifiedMid::roster_hashes`): the history
+    /// an anchor's last-seen head is looked up in.
+    pub roster_hashes: Vec<(u64, [u8; 32])>,
     /// Issued-at, Unix seconds.
     pub iat: u64,
     /// Expiry, Unix seconds, if the signer set one.
@@ -485,22 +601,35 @@ pub fn verify_statement(token: &str, opts: &VerifyOptions) -> Result<VerifiedSta
     //    (sub/aud/nonce/claims) are irrelevant to the four checks — check 4
     //    verifies against the ORIGINAL signing_input from `parts`, not a
     //    re-serialization of this synthetic payload.
+    //
+    //    The roster, chain and method MOVE into it: they were deep-copied (the
+    //    whole embedded roster, every token) and the copies discarded, and
+    //    nothing below reads them but the head version, taken first. The checks
+    //    read only `iss` of the identity fields, so `sub` is not a second copy.
+    let current_version = stmt
+        .embedded_roster_chain
+        .last()
+        .map(|e| e.version)
+        .unwrap_or(stmt.embedded_genesis_roster.version);
     let synthetic = MidJwtPayload {
-        iss: stmt.iss.clone(),
-        sub: stmt.iss.clone(),
+        iss: stmt.iss,
+        sub: String::new(),
         aud: String::new(),
         iat: stmt.iat,
         exp: stmt.exp.unwrap_or(u64::MAX),
         nonce: String::new(),
         claims: BTreeMap::new(),
-        embedded_genesis_roster: stmt.embedded_genesis_roster.clone(),
-        embedded_roster_chain: stmt.embedded_roster_chain.clone(),
-        embedded_verification_method: stmt.embedded_verification_method.clone(),
+        embedded_genesis_roster: stmt.embedded_genesis_roster,
+        embedded_roster_chain: stmt.embedded_roster_chain,
+        embedded_verification_method: stmt.embedded_verification_method,
     };
 
     // 3. The four self-contained cryptographic checks.
-    checks::check_genesis_self_signature(&synthetic)?;
-    checks::check_roster_chain(&synthetic)?;
+    //    The first two answer with the hashes they checked: the roster anchor.
+    let genesis_roster_hash = checks::genesis_verified_hash(&synthetic)?;
+    let mut roster_hashes = Vec::with_capacity(1 + synthetic.embedded_roster_chain.len());
+    roster_hashes.push((synthetic.embedded_genesis_roster.version, genesis_roster_hash));
+    checks::roster_chain_hashes(&synthetic, &mut roster_hashes)?;
     checks::check_current_vm_in_head(&synthetic)?;
     checks::check_jws_signature(&synthetic, parts.signing_input, parts.signature_b64)?;
 
@@ -539,17 +668,13 @@ pub fn verify_statement(token: &str, opts: &VerifyOptions) -> Result<VerifiedSta
         .as_slice()
         .try_into()
         .map_err(|_| VerifyError::Malformed(format!("content_hash is {} bytes, want 32", hash_vec.len())))?;
-    let current_version = stmt
-        .embedded_roster_chain
-        .last()
-        .map(|e| e.version)
-        .unwrap_or(stmt.embedded_genesis_roster.version);
-
     Ok(VerifiedStatement {
-        did: stmt.iss,
+        did: synthetic.iss,
         content_hash,
         content_type: stmt.content_type,
         current_version,
+        genesis_roster_hash,
+        roster_hashes,
         iat: stmt.iat,
         exp: stmt.exp,
         context: stmt.context,

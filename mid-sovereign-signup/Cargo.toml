@@ -53,10 +53,10 @@ cli = ["client", "dep:tokio"]
 # verifies offline, exactly as it would verify a MATA sign-in. This crate
 # never re-rolls any cryptography: the four self-contained checks are
 # mid-verify's, reached through mata-sign.
-mata-sign = { path = "../mata-sign", version = "0.2.0" }
+mata-sign = { path = "../mata-sign", version = "0.2.1" }
 # `IdentitySnapshot` — the signing identity a multi-device service presents
 # to `sign_attestation`. Re-exported so adopters depend on this crate only.
-mid-issuer = { path = "../mid-issuer", version = "0.2.0" }
+mid-issuer = { path = "../mid-issuer", version = "0.2.1" }
 
 # Code commitments and the email index are HMAC-SHA256 under a server-held
 # pepper; stored values never reveal the code or the address.
@@ -87,7 +87,7 @@ getrandom = "0.3"
 # version). Typed collections, single-writer transactions with per-write
 # durability, per-collection DEKs wrapped under a KeyProvider, row AAD bound
 # to table + key + schema version.
-spacedb-store = { version = "0.6.0", optional = true }
+spacedb-store = { version = "0.7.1", optional = true }
 
 # `server` feature. Backend callers prove a did:mata with the house signed-
 # assertion envelope (kms-types) checked by the house verifier (kms-verifier:
@@ -97,10 +97,10 @@ spacedb-store = { version = "0.6.0", optional = true }
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio", "query"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json"], optional = true }
-kms-verifier = { path = "../kms-verifier", version = "0.2.0", optional = true }
+kms-verifier = { path = "../kms-verifier", version = "0.2.2", optional = true }
 kms-types = { path = "../kms-types", version = "0.2.0", optional = true }
-kms-client = { path = "../kms-client", version = "0.2.0", optional = true }
-mid-verify = { path = "../mid-verify", version = "0.2.0", optional = true }
+kms-client = { path = "../kms-client", version = "0.2.1", optional = true }
+mid-verify = { path = "../mid-verify", version = "0.2.1", optional = true }
 mata-cap = { path = "../mata-cap", version = "0.2.0", optional = true }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"], optional = true }
 tracing = { version = "0.1", optional = true }
@@ -127,8 +127,8 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 # Attestation tests sign with the in-memory P-256 device signer and derive a
 # real `did:mata` from the key — the same fixtures mata-sign's own tests use —
 # so every test exercises the genuine artifact, not a mock.
-kms-client = { path = "../kms-client", version = "0.2.0" }
-mid-verify = { path = "../mid-verify", version = "0.2.0" }
+kms-client = { path = "../kms-client", version = "0.2.1" }
+mid-verify = { path = "../mid-verify", version = "0.2.1" }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 # Scratch directories for the on-disk store tests.
 tempfile = "3"
@@ -137,8 +137,14 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio"] }
 kms-types = { path = "../kms-types", version = "0.2.0" }
-kms-verifier = { path = "../kms-verifier", version = "0.2.0" }
+kms-verifier = { path = "../kms-verifier", version = "0.2.2" }
 base64 = "0.22"
+# The instruction-count driver drives the router in-process with `oneshot`.
+tower = { version = "0.5", features = ["util"] }
+
+[[example]]
+name = "ir_signup"
+required-features = ["server"]
 
 [[test]]
 name = "store"

@@ -829,7 +829,7 @@ async fn every_declared_operation_is_routed() {
         );
         assert!(matches!(
             op.need,
-            Need::Operator | Need::Member | Need::Grant(_)
+            Need::Operator | Need::Member | Need::Grant(_) | Need::ProductWriter
         ));
     }
 }
@@ -1169,4 +1169,60 @@ async fn a_first_sign_up_gets_one_welcome_and_a_sign_in_none() {
     h.sign_up("welcome@example.com").await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert_eq!(h.mail.welcomes().len(), 1);
+}
+
+/// **Product flags over HTTP.** Each service named in `SIGNUP_PRODUCT_WRITERS` sets
+/// only its own product on a DID; anyone else, or a writer reaching for another
+/// product, is refused; a reader with `users.read` (here the operator) sees the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_service_sets_only_its_own_product_flag() {
+    let (disco, disco_did) = signer(31);
+    let (bank, bank_did) = signer(32);
+    let (stranger, stranger_did) = signer(33);
+    let (d2, b2) = (disco_did.clone(), bank_did.clone());
+    let h = harness_with(move |c| {
+        c.product_writers.insert("disco".into(), d2);
+        c.product_writers.insert("ironbank".into(), b2);
+    })
+    .await;
+    let put = reqwest::Method::PUT;
+    let user_did = "did:mata:23cM2KbrWrnBaGiQ6SwyLJYkN6e1EAVCsid3Mpd9Gs85A";
+    let path = format!("/v1/admin/tenants/acme/products/{user_did}");
+
+    let (s, rec) = h
+        .admin(&disco, &disco_did, "signup.products.set", put.clone(), &path, Some(json!({ "product": "disco", "value": 1 })))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{rec}");
+    assert_eq!(rec["products"]["disco"]["value"], 1);
+    assert_eq!(rec["did"], user_did);
+
+    // Disco may not set Iron Bank's flag; a stranger may set nothing.
+    let (s, _) = h
+        .admin(&disco, &disco_did, "signup.products.set", put.clone(), &path, Some(json!({ "product": "ironbank", "value": 1 })))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = h
+        .admin(&stranger, &stranger_did, "signup.products.set", put.clone(), &path, Some(json!({ "product": "disco", "value": 1 })))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, rec) = h
+        .admin(&bank, &bank_did, "signup.products.set", put.clone(), &path, Some(json!({ "product": "ironbank", "value": 1 })))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{rec}");
+    assert_eq!(rec["products"]["ironbank"]["value"], 1);
+    assert_eq!(rec["products"]["disco"]["value"], 1, "the earlier flag stays");
+
+    let op = h.operator_did.clone();
+    let (s, got) = h.admin(&h.operator, &op, "signup.products.get", reqwest::Method::GET, &path, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(got, rec);
+    let (s, list) = h
+        .admin(&h.operator, &op, "signup.products.list", reqwest::Method::GET, "/v1/admin/tenants/acme/products", None)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(list["products"].as_array().unwrap().len(), 1);
+    // A writer cannot read.
+    let (s, _) = h.admin(&disco, &disco_did, "signup.products.get", reqwest::Method::GET, &path, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }

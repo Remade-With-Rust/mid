@@ -1263,3 +1263,42 @@ fn events_enter_the_outbox_with_the_write_and_back_off() {
     assert_eq!(r.outbox_len().unwrap(), s.outbox_len().unwrap());
     assert_clean(&r);
 }
+
+/// Product flags: one record per DID per tenant, created on its first flag, unchanged
+/// by setting the same value again, audited, and carried through a dump into a fresh
+/// store.
+#[test]
+fn product_flags_are_kept_per_did_and_survive_a_dump() {
+    let s = mem_store();
+    let did = "did:mata:23cM2KbrWrnBaGiQ6SwyLJYkN6e1EAVCsid3Mpd9Gs85A";
+    let rec = s.set_product(&acme(), did, "disco", 1, "did:mata:disco-gw", NOW).unwrap();
+    assert_eq!(rec.products["disco"].value, 1);
+    assert_eq!(rec.created_at, NOW);
+    let rec = s.set_product(&acme(), did, "ironbank", 1, "did:mata:iron-bank", NOW + 5).unwrap();
+    assert_eq!(rec.products.len(), 2);
+    assert_eq!(rec.products["ironbank"].set_by, "did:mata:iron-bank");
+    // The same value again writes nothing: the timestamps stay.
+    let again = s.set_product(&acme(), did, "disco", 1, "did:mata:disco-gw", NOW + 99).unwrap();
+    assert_eq!(again.products["disco"].set_at, NOW);
+    assert_eq!(again.updated_at, NOW + 5);
+    // Bad names and unknown tenants are refused.
+    assert!(s.set_product(&acme(), did, "Disco!", 1, "x", NOW).is_err());
+    assert!(matches!(
+        s.set_product(&TenantId::parse("nope").unwrap(), did, "disco", 1, "x", NOW),
+        Err(StoreError::UnknownTenant(_))
+    ));
+    let audited = s
+        .audit(Some(&acme()), 0, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|r| matches!(r.event.kind, AuditKind::ProductSet { .. }))
+        .count();
+    assert_eq!(audited, 2, "two changes, two audit rows");
+
+    let dump = s.dump().unwrap();
+    assert_eq!(dump.products.len(), 1);
+    let r = SignupStore::in_memory(pepper()).unwrap();
+    r.restore(&dump).unwrap();
+    assert_eq!(r.product_record(&acme(), did).unwrap(), s.product_record(&acme(), did).unwrap());
+    assert_eq!(r.product_records(&acme()).unwrap().len(), 1);
+}

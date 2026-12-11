@@ -1,6 +1,6 @@
 [package]
 name = "mid-verify"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
@@ -23,6 +23,8 @@ mid-issuer = { path = "../mid-issuer", version = "0.2.0" }
 # signing, so the wire format matches exactly. `ecdsa` feature pulls in
 # Signature + VerifyingKey + signature::Verifier impls.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# ECDSA verification with a precomputed generator table (verify only; see the crate).
+mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.0" }
 
 # SHA-256 prehash for ECDSA verification. Pure Rust, wasm-compatible.
 sha2 = "0.10"

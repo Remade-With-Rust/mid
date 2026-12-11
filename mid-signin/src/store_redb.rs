@@ -114,6 +114,28 @@ impl NonceStore for RedbStore {
     }
 }
 
+impl RedbStore {
+    /// Forget the anchor kept for `did`, so its next sign-in anchors afresh.
+    /// Returns whether one was kept.
+    ///
+    /// For an operator, after a person's roster was legitimately re-minted (a
+    /// wallet whose cache was cleared rebuilt its chain, 2026-10-15): the
+    /// anchor then refuses that person as a fork for good, and nothing in the
+    /// protocol can tell the two apart. One DID only; every other anchor keeps
+    /// its protection.
+    pub fn forget_anchor(&self, did: &str) -> Result<bool, RpError> {
+        let txn = self.db.begin_write().map_err(store_err)?;
+        let removed = {
+            let mut table = txn.open_table(ANCHORS).map_err(store_err)?;
+            // Bound, so the guard `remove` returns is dropped before `table`.
+            let removed = table.remove(did).map_err(store_err)?.is_some();
+            removed
+        };
+        txn.commit().map_err(store_err)?;
+        Ok(removed)
+    }
+}
+
 impl AnchorStore for RedbStore {
     fn check_and_update(&self, did: &str, presented: &PresentedRoster) -> Result<(), RpError> {
         let txn = self.db.begin_write().map_err(store_err)?;

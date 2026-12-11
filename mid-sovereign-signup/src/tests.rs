@@ -421,7 +421,7 @@ fn sign_up_then_sign_in() {
     assert_eq!(ch.attempts, 1);
     assert_eq!(ch.consumed_reason, Some(ConsumedReason::Verified));
     assert_eq!(ch.consumed_at, Some(NOW + 30));
-    let kinds: Vec<_> = r.audit.iter().map(|a| a.kind).collect();
+    let kinds: Vec<_> = r.audit.iter().map(|a| a.kind.clone()).collect();
     assert_eq!(kinds, vec![AuditKind::CodeAccepted, AuditKind::UserCreated]);
     assert!(r.audit.iter().all(|a| a.user.as_ref() == Some(&v.user.id)));
 
@@ -728,7 +728,7 @@ fn resend_cooldown_then_supersede() {
         &s1.challenge.id,
         &new_code
     ));
-    let kinds: Vec<_> = s2.audit.iter().map(|a| a.kind).collect();
+    let kinds: Vec<_> = s2.audit.iter().map(|a| a.kind.clone()).collect();
     assert_eq!(
         kinds,
         vec![AuditKind::ChallengeSuperseded, AuditKind::ChallengeIssued]
@@ -1135,4 +1135,74 @@ fn attestation_rejects_a_plain_statement_and_a_tampered_preview() {
     )
     .unwrap_err();
     assert!(matches!(e, AttestError::ContentMismatch));
+}
+
+#[test]
+fn user_records_are_kept_listed_replaced_deleted_and_go_with_the_user() {
+    use serde_json::json;
+    let store = crate::SignupStore::in_memory(pepper()).unwrap();
+    let mut entropy = FixedEntropy::new(vec![3u8; 256]);
+    let t = Tenant::new(tenant(), "Acme", vec![], NOW, &mut entropy).unwrap();
+    store.create_tenant(&t).unwrap();
+    let email = crate::NormalizedEmail::parse("rec@example.com").unwrap();
+    let user = store
+        .import_user(
+            &User {
+                id: UserId::from_random_bytes([8; 16]),
+                tenant: tenant(),
+                email: email.clone(),
+                email_idx: crate::EmailIndex::derive(&pepper(), &tenant(), &email),
+                email_verified_at: Some(NOW),
+                created_at: NOW,
+                last_sign_in_at: None,
+                linked_did: None,
+                username: None,
+                metadata: Default::default(),
+            },
+            NOW,
+        )
+        .unwrap();
+
+    // Not a record: a bad kind, a bad id, a value past the cap, an unknown user.
+    assert!(store.put_user_record(&tenant(), &user.id, "Home", "h1", json!({}), NOW).is_err());
+    assert!(store.put_user_record(&tenant(), &user.id, "home", "h 1", json!({}), NOW).is_err());
+    assert!(store.put_user_record(&tenant(), &user.id, "home", "big", json!("x".repeat(70_000)), NOW).is_err());
+    assert!(store.put_user_record(&tenant(), &UserId::from_random_bytes([9; 16]), "home", "h1", json!({}), NOW).is_err());
+
+    let a = store.put_user_record(&tenant(), &user.id, "home", "h1", json!({"name": "Lake"}), NOW).unwrap();
+    let _b = store.put_user_record(&tenant(), &user.id, "home", "h2", json!({"name": "Town"}), NOW + 1).unwrap();
+    let _other = store.put_user_record(&tenant(), &user.id, "note", "n1", json!(1), NOW + 1).unwrap();
+    assert_eq!(a.created_at, NOW);
+    let replaced = store.put_user_record(&tenant(), &user.id, "home", "h1", json!({"name": "Lake house"}), NOW + 5).unwrap();
+    assert_eq!(replaced.created_at, NOW, "a replaced record keeps its creation time");
+    assert_eq!(replaced.updated_at, NOW + 5);
+    let homes = store.user_records(&tenant(), &user.id, "home").unwrap();
+    assert_eq!(homes.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["h1", "h2"]);
+    assert_eq!(store.user_record(&tenant(), &user.id, "home", "h1").unwrap().unwrap().value["name"], "Lake house");
+    assert!(store.delete_user_record(&tenant(), &user.id, "home", "h2", NOW + 6).unwrap());
+    assert!(!store.delete_user_record(&tenant(), &user.id, "home", "h2", NOW + 6).unwrap());
+
+    // The dump carries them, and a restore brings them back as they were.
+    let dump = store.dump().unwrap();
+    assert_eq!(dump.records.len(), 2);
+    let restored = crate::SignupStore::in_memory(pepper()).unwrap();
+    restored.restore(&dump).unwrap();
+    assert_eq!(restored.user_records(&tenant(), &user.id, "home").unwrap().len(), 1);
+    assert_eq!(restored.user_records(&tenant(), &user.id, "note").unwrap().len(), 1);
+
+    // Audited, and gone with the user.
+    let kinds: Vec<String> = store
+        .audit(None, 0, 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| match row.event.kind {
+            AuditKind::RecordSet { record_kind } => Some(format!("set:{record_kind}")),
+            AuditKind::RecordDeleted { record_kind } => Some(format!("del:{record_kind}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, vec!["set:home", "set:home", "set:note", "set:home", "del:home"]);
+    assert!(store.delete_user(&tenant(), &user.id, NOW + 7).unwrap());
+    assert!(store.user_records(&tenant(), &user.id, "home").unwrap().is_empty());
+    assert!(store.user_records(&tenant(), &user.id, "note").unwrap().is_empty());
 }

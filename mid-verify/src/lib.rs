@@ -68,7 +68,6 @@ pub use mid_issuer::{
     EmbeddedVerificationMethod, MidJwtPayload, VerificationMethod,
 };
 
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 // ─── Public API ────────────────────────────────────────────────────────────
@@ -190,60 +189,92 @@ impl VerifiedMid {
 /// reads no clock, makes no remote calls. The caller supplies the
 /// wall-clock time via [`VerifyConfig::now_unix_secs`].
 pub fn verify_mid_response(jwt: &str, config: &VerifyConfig) -> Result<VerifiedMid, VerifyError> {
+    verify_inner(
+        jwt,
+        &config.expected_audience,
+        Some(&config.expected_nonce),
+        config.now_unix_secs,
+        config.max_iat_skew_secs,
+    )
+    .map(|(verified, _)| verified)
+}
+
+/// [`verify_mid_response`] for a relying party that reads the nonce out of
+/// the token instead of holding it beside the session: every check except the
+/// nonce comparison, and the token's nonce handed back.
+///
+/// **The caller MUST then prove that nonce is one it issued and consume it**
+/// (single use) -- that is what makes the token fresh. `mid-signin`'s
+/// `Authenticator::authenticate_with_embedded_nonce` does exactly that. It
+/// used to read the nonce in a first pass (decode and parse the payload) and
+/// verify in a second (decode and parse it again); this is the one pass.
+pub fn verify_mid_response_echoed_nonce(
+    jwt: &str,
+    expected_audience: &str,
+    now_unix_secs: u64,
+    max_iat_skew_secs: u64,
+) -> Result<(VerifiedMid, String), VerifyError> {
+    verify_inner(jwt, expected_audience, None, now_unix_secs, max_iat_skew_secs)
+}
+
+fn verify_inner(
+    jwt: &str,
+    expected_audience: &str,
+    expected_nonce: Option<&str>,
+    now_unix_secs: u64,
+    max_iat_skew_secs: u64,
+) -> Result<(VerifiedMid, String), VerifyError> {
     // 1. Split JWS into segments + decode header/payload.
     let parts = checks::split_jws(jwt)?;
     checks::validate_jws_header(&parts.header_bytes)?;
-    let payload: MidJwtPayload = serde_json::from_slice(&parts.payload_bytes)?;
+    let mut payload: MidJwtPayload = serde_json::from_slice(&parts.payload_bytes)?;
 
     // 2. Metadata checks: audience, nonce, expiry, not-yet-valid.
-    if payload.aud != config.expected_audience {
+    if payload.aud != expected_audience {
         return Err(VerifyError::AudienceMismatch {
-            expected: config.expected_audience.clone(),
+            expected: expected_audience.to_string(),
             actual: payload.aud.clone(),
         });
     }
-    if payload.nonce != config.expected_nonce {
+    if expected_nonce.is_some_and(|n| payload.nonce != n) {
         return Err(VerifyError::NonceMismatch);
     }
-    if config.now_unix_secs >= payload.exp {
+    if now_unix_secs >= payload.exp {
         return Err(VerifyError::Expired {
             exp: payload.exp,
-            now: config.now_unix_secs,
+            now: now_unix_secs,
         });
     }
-    if payload.iat > config.now_unix_secs.saturating_add(config.max_iat_skew_secs) {
+    if payload.iat > now_unix_secs.saturating_add(max_iat_skew_secs) {
         return Err(VerifyError::NotYetValid {
             iat: payload.iat,
-            now: config.now_unix_secs,
-            max_skew_secs: config.max_iat_skew_secs,
+            now: now_unix_secs,
+            max_skew_secs: max_iat_skew_secs,
         });
     }
 
     // 3. The four cryptographic checks. Each is isolated; the
     //    orchestrator just calls them in order.
-    checks::check_genesis_self_signature(&payload)?;
-    checks::check_roster_chain(&payload)?;
+    //    The genesis and chain checks hand back the hashes their signatures
+    //    were verified over: those ARE the roster hashes the RP anchors on
+    //    (step 4), so nothing is canonicalized or hashed twice.
+    let genesis_roster_hash = checks::genesis_verified_hash(&payload)?;
+    let mut roster_hashes = Vec::with_capacity(1 + payload.embedded_roster_chain.len());
+    roster_hashes.push((payload.embedded_genesis_roster.version, genesis_roster_hash));
+    checks::roster_chain_hashes(&payload, &mut roster_hashes)?;
     checks::check_current_vm_in_head(&payload)?;
     checks::check_jws_signature(&payload, parts.signing_input, parts.signature_b64)?;
 
-    // 4. Compute genesis_roster_hash + current_version for the RP's
-    //    anchoring + rollback-detection use.
-    let genesis_canonical = mid_issuer::canonical::genesis_canonical_bytes(
-        &payload.embedded_genesis_roster,
-    );
-    let genesis_roster_hash: [u8; 32] = Sha256::digest(&genesis_canonical).into();
+    // 4. current_version for the RP's anchoring + rollback detection; the
+    //    roster hashes came out of step 3.
     let current_version = payload
         .embedded_roster_chain
         .last()
         .map(|e| e.version)
         .unwrap_or(payload.embedded_genesis_roster.version);
-    let mut roster_hashes = vec![(payload.embedded_genesis_roster.version, genesis_roster_hash)];
-    for entry in &payload.embedded_roster_chain {
-        let bytes = mid_issuer::canonical::chain_entry_canonical_bytes(entry);
-        roster_hashes.push((entry.version, Sha256::digest(&bytes).into()));
-    }
 
-    Ok(VerifiedMid {
+    let nonce = std::mem::take(&mut payload.nonce);
+    let verified = VerifiedMid {
         did: payload.iss.clone(),
         genesis_roster_hash,
         current_version,
@@ -252,7 +283,8 @@ pub fn verify_mid_response(jwt: &str, config: &VerifyConfig) -> Result<VerifiedM
         exp: payload.exp,
         aud: payload.aud,
         roster_hashes,
-    })
+    };
+    Ok((verified, nonce))
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────────
@@ -260,6 +292,7 @@ pub fn verify_mid_response(jwt: &str, config: &VerifyConfig) -> Result<VerifiedM
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use kms_client::{DeviceSigner, InMemoryDeviceSigner};
     use mid_issuer::{
@@ -591,6 +624,39 @@ mod tests {
             }
             other => panic!("expected NotYetValid, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_remembered_roster_signature_admits_nothing_else() {
+        let identity = IdentityFixture::new("device-remember", "dev-laptop");
+        let snapshot = fresh_identity(&identity);
+        let signer = InMemoryDeviceSigner::new("dev-laptop", make_signing_key("device-remember"));
+        let good = mint_jwt(&snapshot, &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        let config = fresh_config(1_716_700_010, "nonce-abc");
+        // Twice: the second passes through the remembered genesis signature.
+        verify_mid_response(&good, &config).unwrap();
+        verify_mid_response(&good, &config).unwrap();
+
+        // The same signature over a roster that differs by one field.
+        let mut moved = snapshot.clone();
+        moved.genesis_roster.signed_at += 1;
+        let jwt = mint_jwt(&moved, &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        assert!(matches!(
+            verify_mid_response(&jwt, &config).unwrap_err(),
+            VerifyError::GenesisSignatureInvalid
+        ));
+
+        // The same roster with one bit of the remembered signature flipped.
+        let mut flipped = snapshot.clone();
+        let mut sig =
+            URL_SAFE_NO_PAD.decode(&flipped.genesis_roster.self_signed_by_genesis_key).unwrap();
+        sig[0] ^= 0x01;
+        flipped.genesis_roster.self_signed_by_genesis_key = URL_SAFE_NO_PAD.encode(sig);
+        let jwt = mint_jwt(&flipped, &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        assert!(matches!(
+            verify_mid_response(&jwt, &config).unwrap_err(),
+            VerifyError::GenesisSignatureInvalid
+        ));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "kms-client"
-version = "0.2.0"
+version = "0.2.1"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
@@ -20,8 +20,10 @@ p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"]
 
 # HTTP client. wasm32-target requests are routed through the browser's fetch
 # API automatically; native targets use rustls. Defaults disabled so we
-# explicitly opt into the feature set we want.
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+# explicitly opt into the feature set we want. Optional behind `http` (on by
+# default): a verify-only or signer-only build takes `default-features = false`
+# and gets the DeviceSigner trait without reqwest, rustls or ring.
+reqwest = { version = "0.12", default-features = false, features = ["json"], optional = true }
 
 # JSON serde for the request/response bodies.
 serde = { version = "1", features = ["derive"] }
@@ -42,11 +44,16 @@ getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 # Native gets rustls + tokio runtime via reqwest.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+
+[features]
+default = ["http"]
+# KmsClient, the HTTP round-trip to the verifier's /v1/nonce endpoint.
+http = ["dep:reqwest"]
 
 [dev-dependencies]
 # Integration test: kms-client signs, kms-verifier verifies. End-to-end
 # proof the two crates agree on the wire format and signing rules.
-kms-verifier = { path = "../kms-verifier", version = "0.2.0" }
+kms-verifier = { path = "../kms-verifier", version = "0.2.2" }
 tokio = { version = "1", features = ["rt", "macros", "sync"] }
 rand_core = { version = "0.6", features = ["getrandom"] }

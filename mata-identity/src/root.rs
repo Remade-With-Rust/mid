@@ -95,11 +95,15 @@ pub fn derive_root_identity(vault_key: &[u8]) -> Result<RootIdentity, IdentityEr
     let sk =
         SigningKey::from_bytes((&scalar).into()).map_err(|_| IdentityError::InvalidPrivateKey)?;
     let vk = sk.verifying_key();
+    // The DID and the multibase share one body: base58 of the compressed key
+    // (as `did_from_verifying_key` and `multibase_from_verifying_key` build
+    // them). Encoded once; the frozen vector pins both.
+    let b58 = bs58::encode(vk.to_encoded_point(true).as_bytes()).into_string();
     Ok(RootIdentity {
-        did: did_from_verifying_key(vk),
+        did: format!("did:mata:{b58}"),
         private_scalar: scalar,
         public_key_sec1: vk.to_encoded_point(false).as_bytes().to_vec(),
-        public_key_multibase: multibase_from_verifying_key(vk),
+        public_key_multibase: format!("z{b58}"),
     })
 }
 
@@ -110,6 +114,41 @@ pub fn did_from_public_key_sec1(public_key_sec1: &[u8]) -> Result<String, Identi
     let vk = VerifyingKey::from_sec1_bytes(public_key_sec1)
         .map_err(|e| IdentityError::InvalidSec1(e.to_string()))?;
     Ok(did_from_verifying_key(&vk))
+}
+
+/// The public key a key-derived `did:mata:<base58btc(compressed key)>` names,
+/// as SEC1 uncompressed (65 bytes), the inverse of [`did_from_public_key_sec1`].
+/// What a verifier with nothing but the DID uses: an owner ticket on an
+/// installer stick (iso-installer P1), a control proof, a Home Computer's pinned
+/// owner. A legacy `did:mata:<uuid>` names no key and is refused, as is any
+/// other prefix, base58 that is not a 33-byte compressed point, or a point off
+/// the curve.
+pub fn public_key_sec1_from_did(did: &str) -> Result<Vec<u8>, IdentityError> {
+    let Some(suffix) = did.strip_prefix("did:mata:") else {
+        return Err(IdentityError::InvalidSec1(format!("not a did:mata DID: {did:?}")));
+    };
+    if suffix.is_empty() || suffix.contains(':') {
+        return Err(IdentityError::InvalidSec1(format!("not a key-derived DID: {did:?}")));
+    }
+    let bytes = bs58::decode(suffix)
+        .into_vec()
+        .map_err(|e| IdentityError::InvalidSec1(format!("not a key-derived DID ({e}): {did:?}")))?;
+    if bytes.len() != 33 {
+        return Err(IdentityError::InvalidSec1(format!(
+            "not a key-derived DID ({} bytes decoded, a compressed key is 33): {did:?}",
+            bytes.len()
+        )));
+    }
+    let vk = VerifyingKey::from_sec1_bytes(&bytes)
+        .map_err(|e| IdentityError::InvalidSec1(format!("the DID's key is not on the curve ({e}): {did:?}")))?;
+    // One key, one DID string: a point in another SEC1 form (the compact tag 5,
+    // which the curve library also decompresses) or a non-canonical base58 would
+    // name the same key under a string every DID comparison treats as someone
+    // else. Only the DID `did_from_public_key_sec1` would produce is accepted.
+    if did_from_verifying_key(&vk) != did {
+        return Err(IdentityError::InvalidSec1(format!("not the canonical DID of its key: {did:?}")));
+    }
+    Ok(vk.to_encoded_point(false).as_bytes().to_vec())
 }
 
 /// The `publicKeyMultibase` form of a SEC1 public key, as the genesis
@@ -137,6 +176,39 @@ fn multibase_from_verifying_key(vk: &VerifyingKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_derived_did_decodes_to_its_key_and_a_legacy_one_does_not() {
+        let (_, pk) = crate::keypair_from_scalar_bytes(&[7u8; 32]).unwrap();
+        let did = did_from_public_key_sec1(&pk).unwrap();
+        assert_eq!(public_key_sec1_from_did(&did).unwrap(), pk, "round trip to the uncompressed key");
+        let compressed = VerifyingKey::from_sec1_bytes(&pk).unwrap().to_encoded_point(true);
+        assert_eq!(did_from_public_key_sec1(compressed.as_bytes()).unwrap(), did);
+        let wrong_length = format!("did:mata:{}", bs58::encode([2u8; 32]).into_string());
+        let bad_tag = format!("did:mata:{}", bs58::encode([1u8; 33]).into_string());
+        // x = 2^256 - 1 is no field element, so no point has it.
+        let mut not_a_point = vec![2u8];
+        not_a_point.extend_from_slice(&[0xFFu8; 32]);
+        let off_curve = format!("did:mata:{}", bs58::encode(&not_a_point).into_string());
+        // The same key in SEC1's compact form (tag 5) decodes, but is not the
+        // string `did_from_public_key_sec1` would produce: refused, one DID per key.
+        let mut compact = compressed.as_bytes().to_vec();
+        compact[0] = 5;
+        let other_form = format!("did:mata:{}", bs58::encode(&compact).into_string());
+        for bad in [
+            "did:mata:75adf781-0000-4000-8000-000000000000",
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            "did:mata:",
+            "did:mata:entity:abc",
+            "did:mata:0OIl",
+            wrong_length.as_str(),
+            bad_tag.as_str(),
+            off_curve.as_str(),
+            other_form.as_str(),
+        ] {
+            assert!(matches!(public_key_sec1_from_did(bad), Err(IdentityError::InvalidSec1(_))), "{bad}");
+        }
+    }
     use crate::{derive_entity_identity, keypair_from_scalar_bytes, PURPOSE_ENCRYPTION};
 
     const VAULT: &[u8; 32] = &[0x42u8; 32];

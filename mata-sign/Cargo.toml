@@ -1,6 +1,6 @@
 [package]
 name = "mata-sign"
-version = "0.2.0"
+version = "0.2.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
 edition = "2021"
@@ -21,7 +21,11 @@ mid-issuer = { path = "../mid-issuer", version = "0.2.0" }
 # (genesis self-sig → roster chain → head VM → JWS signature), the JWS splitter,
 # header validation, and key/DID decoding. mata-sign hands these a synthetic
 # payload shaped from its own statement — no crypto is re-rolled here.
-mid-verify = { path = "../mid-verify", version = "0.2.0" }
+mid-verify = { path = "../mid-verify", version = "0.2.1" }
+# Checking a fresh genesis self-signature before it is remembered (see
+# `genesis_self_signature`).
+mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.0" }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 
 # JSON serialization of the signed-statement payload (the JWS second segment).
 serde = { version = "1", features = ["derive"] }

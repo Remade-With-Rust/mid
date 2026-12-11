@@ -115,8 +115,9 @@ pub use pepper::{Pepper, PepperError};
 pub use policy::{Policy, PolicyError, RateLimited, RateWindow};
 pub use records::{
     normalize_username, AuditEvent, AuditKind, Challenge, ChallengeId, ConsumedReason,
-    RejectReason, Tenant, TenantId, TenantIdError, TenantMember, User, UserId, UserIdError,
-    WebhookEndpoint, WebhookFormat, WEBHOOK_EVENTS,
+    valid_record_id, valid_record_kind, RejectReason, Tenant, TenantId, TenantIdError, TenantMember,
+    User, UserId, UserIdError, UserRecord, WebhookEndpoint, WebhookFormat, MAX_RECORD_BYTES,
+    WEBHOOK_EVENTS,
 };
 pub use seams::{
     BoxFuture, CodeMessage, Entropy, EntropyError, FixedEntropy, MailError, Mailer, OsEntropy,

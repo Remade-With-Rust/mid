@@ -34,6 +34,9 @@ pub enum Need {
     Grant(&'static str),
     /// Any member of the tenant, or an operator.
     Member,
+    /// A service named in `SIGNUP_PRODUCT_WRITERS`; the handler then checks it
+    /// sets only its own product.
+    ProductWriter,
 }
 
 /// One backend operation: its id (= the assertion purpose), its route, and
@@ -141,6 +144,24 @@ pub const OPS: &[Op] = &[
         need: Need::Grant("users.write"),
     },
     Op {
+        id: "signup.products.set",
+        method: "PUT",
+        path: "/v1/admin/tenants/:tenant/products/:did",
+        need: Need::ProductWriter,
+    },
+    Op {
+        id: "signup.products.get",
+        method: "GET",
+        path: "/v1/admin/tenants/:tenant/products/:did",
+        need: Need::Grant("users.read"),
+    },
+    Op {
+        id: "signup.products.list",
+        method: "GET",
+        path: "/v1/admin/tenants/:tenant/products",
+        need: Need::Grant("users.read"),
+    },
+    Op {
         id: "signup.usage.read",
         method: "GET",
         path: "/v1/admin/tenants/:tenant/usage",
@@ -183,6 +204,11 @@ pub(crate) fn routes<E: StoreEngine + 'static>() -> Router<Arc<Server<E>>> {
         )
         .route("/v1/admin/tenants/:tenant/audit", get(audit_read::<E>))
         .route("/v1/admin/tenants/:tenant/usage", get(usage_read::<E>))
+        .route("/v1/admin/tenants/:tenant/products", get(products_list::<E>))
+        .route(
+            "/v1/admin/tenants/:tenant/products/:did",
+            put(products_set::<E>).get(products_get::<E>),
+        )
         .route("/v1/admin/tenants/:tenant/referrals", get(referrals_list::<E>))
         .route(
             "/v1/admin/tenants/:tenant/users/:user/referral-percent",
@@ -261,6 +287,7 @@ async fn authorize<E: StoreEngine + 'static>(
         || match op.need {
             Need::Operator => false,
             Need::Member => member,
+            Need::ProductWriter => s.cfg.product_writers.values().any(|d| d == &who.did),
             Need::Grant(action) => tenant
                 .is_some_and(|t| caller.can(&Capability::scoped("signup", action, t.as_str()))),
         };
@@ -620,6 +647,86 @@ struct SetPercent {
 }
 
 /// Set a referrer's profit share (0–100).
+#[derive(Deserialize)]
+struct SetProduct {
+    product: String,
+    value: u8,
+}
+
+/// `PUT /v1/admin/tenants/:tenant/products/:did {product, value}`: the service
+/// that runs `product` records that this DID uses it (or no longer does). Each
+/// writer sets only its own product.
+async fn products_set<E: StoreEngine + 'static>(
+    State(s): State<Arc<Server<E>>>,
+    headers: HeaderMap,
+    Path((t, did)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let tid = match tenant_id(&t) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
+    let writer = match authorize(&s, &headers, "signup.products.set", Some(&tid)).await {
+        Ok(did) => did,
+        Err(e) => return e.into_response(),
+    };
+    let b: SetProduct = match parse(&body) {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
+    if s.cfg.product_writers.get(&b.product) != Some(&writer) {
+        tracing::info!(product = %b.product, did = %writer, "product flag refused: not this product's writer");
+        return ApiError::forbidden().into_response();
+    }
+    let store = s.store.clone();
+    let now = s.now();
+    match blocking(move || store.set_product(&tid, &did, &b.product, b.value, &writer, now)).await {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+/// `GET /v1/admin/tenants/:tenant/products/:did`: the products one DID uses.
+async fn products_get<E: StoreEngine + 'static>(
+    State(s): State<Arc<Server<E>>>,
+    headers: HeaderMap,
+    Path((t, did)): Path<(String, String)>,
+) -> Response {
+    let tid = match tenant_id(&t) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = authorize(&s, &headers, "signup.products.get", Some(&tid)).await {
+        return e.into_response();
+    }
+    let store = s.store.clone();
+    match blocking(move || store.product_record(&tid, &did)).await {
+        Ok(Some(rec)) => Json(rec).into_response(),
+        Ok(None) => ApiError::new(StatusCode::NOT_FOUND, "not_found", "no product flags for this DID").into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+/// `GET /v1/admin/tenants/:tenant/products`: every DID's products.
+async fn products_list<E: StoreEngine + 'static>(
+    State(s): State<Arc<Server<E>>>,
+    headers: HeaderMap,
+    Path(t): Path<String>,
+) -> Response {
+    let tid = match tenant_id(&t) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = authorize(&s, &headers, "signup.products.list", Some(&tid)).await {
+        return e.into_response();
+    }
+    let store = s.store.clone();
+    match blocking(move || store.product_records(&tid)).await {
+        Ok(recs) => Json(serde_json::json!({ "products": recs })).into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
 async fn referral_percent_set<E: StoreEngine + 'static>(
     State(s): State<Arc<Server<E>>>,
     headers: HeaderMap,

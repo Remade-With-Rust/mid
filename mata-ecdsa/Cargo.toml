@@ -1,0 +1,16 @@
+[package]
+name = "mata-ecdsa"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Remade-With-Rust/mid"
+edition = "2021"
+description = "ECDSA P-256 verification with a precomputed table for the curve's fixed generator. Verification only: every input is public, so the variable-time table is safe there; signing is untouched and stays in p256's constant-time code."
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+# The same curve arithmetic every MATA verifier already uses. Nothing here
+# reimplements field or point math: this crate only changes HOW the
+# generator multiple in a verification is formed.
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }

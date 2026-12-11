@@ -1,6 +1,6 @@
 [package]
 name = "mid-signin"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
@@ -23,7 +23,7 @@ redb-store = ["dep:redb"]
 [dependencies]
 # The canonical verifier. This crate NEVER re-implements any check —
 # it composes verify_mid_response with the stateful RP duties.
-mid-verify = { path = "../mid-verify", version = "0.2.0" }
+mid-verify = { path = "../mid-verify", version = "0.2.1" }
 
 # base64url payload peek (extracting the echoed nonce before verification)
 # uses the same engine/alphabet as the JWS itself.

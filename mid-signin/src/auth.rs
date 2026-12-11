@@ -81,14 +81,30 @@ impl Authenticator {
         now_unix_secs: u64,
         max_iat_skew_secs: u64,
     ) -> Result<RpSession, RpError> {
-        let nonce = peek_nonce(jwt)?;
-        let params = VerifyParams {
-            expected_audience: expected_audience.to_owned(),
-            expected_nonce: nonce,
+        // One pass: verify everything but the nonce, and get the token's
+        // nonce back to consume. (It was: decode and parse the payload to read
+        // the nonce, then decode and parse it again to verify.)
+        let (verified, nonce) = match mid_verify::verify_mid_response_echoed_nonce(
+            jwt,
+            expected_audience,
             now_unix_secs,
             max_iat_skew_secs,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                // Errors as the two-pass flow reported them: a token whose
+                // nonce cannot be read is malformed before it is unverifiable.
+                peek_nonce(jwt)?;
+                return Err(e.into());
+            }
         };
-        self.authenticate(jwt, &params)
+        let session = RpSession::from_verified(verified);
+        if !self.nonces.consume(&nonce, now_unix_secs)? {
+            return Err(RpError::NonceRejected);
+        }
+        self.anchors
+            .check_and_update(&session.did, &session.presented_roster())?;
+        Ok(session)
     }
 }
 

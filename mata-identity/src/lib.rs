@@ -34,8 +34,7 @@
 //! - No network calls — uploading the pubkey to Supabase happens in
 //!   `dioxus-supabase-auth`.
 
-use p256::ecdsa::signature::{Signer, Verifier};
-use p256::ecdsa::{DerSignature, Signature, SigningKey, VerifyingKey};
+use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 pub use p256;
@@ -48,6 +47,8 @@ pub mod hkdf;
 pub mod entity;
 // DID-logins v2 (ADR 0011): the personal root derived from the vault key.
 pub mod root;
+// ADR 0012: the Home key a paired box holds instead of the vault key.
+pub mod home;
 
 pub use canonicalize::{canonicalize_for_signing_unsigned, CanonicalizeError};
 pub use did::{did_for_user, DidDocument, DidProof, MataAttestation, ServiceEndpoint, VerificationMethod};
@@ -56,6 +57,10 @@ pub use entity::{
     EntityIdentity, ENTITY_PROOF_VERSION,
 };
 pub use hkdf::{derive_subordinate_key, PURPOSE_ENCRYPTION};
+pub use home::{
+    derive_business_key, derive_home_key, HomeKeys, SecretKey32, PURPOSE_HOME, PURPOSE_HOME_BUSINESS,
+    PURPOSE_HOME_FILES, PURPOSE_HOME_INDEX,
+};
 pub use root::{
     derive_root_identity, did_from_public_key_sec1, multibase_from_public_key_sec1, RootIdentity,
     MID_DERIVED_GENESIS_EPOCH, MID_GENESIS_DEVICE_KID, PURPOSE_ROOT_SIGNING,
@@ -126,7 +131,6 @@ impl From<base64::DecodeError> for IdentityError {
 /// - `public_key_sec1_bytes` — 65 bytes of SEC1 uncompressed encoding
 ///   (`0x04 || X || Y`). Safe to store plaintext.
 pub fn generate_identity_keypair() -> Result<(Vec<u8>, Vec<u8>), IdentityError> {
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
 
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|e| IdentityError::KeyGenFailed(e.to_string()))?;
@@ -211,7 +215,6 @@ pub fn generate_device_encryption_keypair() -> Result<(Vec<u8>, Vec<u8>), Identi
 pub fn keypair_from_scalar_bytes(
     scalar_bytes: &[u8; 32],
 ) -> Result<(Vec<u8>, Vec<u8>), IdentityError> {
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
 
     let signing_key = SigningKey::from_bytes(scalar_bytes.into())
         .map_err(|_| IdentityError::InvalidPrivateKey)?;
@@ -235,11 +238,160 @@ pub fn sign_with_private_key(
     private_key_bytes: &[u8],
     challenge: &[u8],
 ) -> Result<Vec<u8>, IdentityError> {
-    let signing_key = SigningKey::from_bytes(private_key_bytes.into())
-        .map_err(|_| IdentityError::InvalidPrivateKey)?;
-    let signature: Signature = signing_key.sign(challenge);
-    let der: DerSignature = signature.to_der();
-    Ok(der.as_bytes().to_vec())
+    use ecdsa::hazmat::SignPrimitive as _;
+    use sha2::Digest as _;
+    use zeroize::Zeroize as _;
+
+    // A slice of any other length panicked here (`&[u8]` into a fixed-size
+    // array), taking the calling service down on a malformed key.
+    if private_key_bytes.len() != 32 {
+        return Err(IdentityError::InvalidPrivateKey);
+    }
+    // Exactly what `SigningKey::sign` does -- RFC 6979 over the SHA-256 of the
+    // message -- without building a `SigningKey`, whose constructor also
+    // computes the public key (a full scalar multiplication, ~40% of a
+    // signature) that signing never reads. Same scalar validation (zero and
+    // values >= n are refused), same nonce, same signature, byte for byte.
+    let mut scalar: p256::NonZeroScalar = Option::from(p256::NonZeroScalar::from_repr(
+        *p256::FieldBytes::from_slice(private_key_bytes),
+    ))
+    .ok_or(IdentityError::InvalidPrivateKey)?;
+    let prehash = sha2::Sha256::digest(challenge);
+    let signed = scalar.try_sign_prehashed_rfc6979::<sha2::Sha256>(&prehash, &[]);
+    scalar.zeroize();
+    let (signature, _) = signed.map_err(|_| IdentityError::InvalidPrivateKey)?;
+    Ok(signature.to_der().as_bytes().to_vec())
+}
+
+/// Verify a DER signature over `challenge` with an already-decoded key, through
+/// the verify-only generator table ([`mata_ecdsa::verify_prehash`]): the same
+/// SHA-256 prehash and the same accept/reject decisions as p256's `verify`.
+fn verify_der(
+    verifying_key: &VerifyingKey,
+    challenge: &[u8],
+    signature_der: &[u8],
+) -> Result<(), IdentityError> {
+    use sha2::Digest as _;
+    let signature =
+        Signature::from_der(signature_der).map_err(|_| IdentityError::InvalidSignature)?;
+    let prehash: [u8; 32] = sha2::Sha256::digest(challenge).into();
+    mata_ecdsa::verify_prehash(verifying_key, &prehash, &signature)
+        .map_err(|_| IdentityError::VerificationFailed)
+}
+
+/// [`verify_der`] for signatures that are presented again and again -- a
+/// company's control proof on every request that acts for it, a contact's DID
+/// document on every read. A signature that verified is remembered by its exact
+/// inputs (the key, the SHA-256 of the signed bytes, the DER signature), written
+/// only after it verified, so a hit admits precisely inputs that already
+/// passed; one changed bit misses and is verified in full. Which key must have
+/// signed is still decided by the caller on every call. Per-message signatures
+/// never come through here: they would only crowd the set.
+pub(crate) fn verify_der_remembered(
+    verifying_key: &VerifyingKey,
+    challenge: &[u8],
+    signature_der: &[u8],
+) -> Result<(), IdentityError> {
+    use sha2::Digest as _;
+    let signature =
+        Signature::from_der(signature_der).map_err(|_| IdentityError::InvalidSignature)?;
+    let prehash: [u8; 32] = sha2::Sha256::digest(challenge).into();
+    let entry = verified_memo::entry(verifying_key, &prehash, signature_der);
+    if verified_memo::seen(&entry) {
+        return Ok(());
+    }
+    mata_ecdsa::verify_prehash(verifying_key, &prehash, &signature)
+        .map_err(|_| IdentityError::VerificationFailed)?;
+    verified_memo::remember(entry);
+    Ok(())
+}
+
+/// [`verify_signature_sec1`] for a proof that is presented repeatedly
+/// (see [`verify_der_remembered`]).
+pub(crate) fn verify_signature_sec1_remembered(
+    public_key_sec1: &[u8],
+    challenge: &[u8],
+    signature_der: &[u8],
+) -> Result<(), IdentityError> {
+    let verifying_key = key_memo::from_sec1(public_key_sec1)
+        .map_err(|_| IdentityError::InvalidSec1("malformed SEC1 P-256 point".into()))?;
+    verify_der_remembered(&verifying_key, challenge, signature_der)
+}
+
+/// Signatures that have verified, by their exact inputs; see
+/// [`verify_der_remembered`]. Bounded: at [`verified_memo::CAP`] entries the
+/// set is cleared and refills.
+mod verified_memo {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    use p256::ecdsa::VerifyingKey;
+
+    pub(crate) const CAP: usize = 4096;
+
+    fn set() -> &'static Mutex<HashSet<Vec<u8>>> {
+        static SET: OnceLock<Mutex<HashSet<Vec<u8>>>> = OnceLock::new();
+        SET.get_or_init(Default::default)
+    }
+
+    /// Key (SEC1 compressed, 33 bytes) | prehash (32) | the DER signature.
+    pub(crate) fn entry(key: &VerifyingKey, prehash: &[u8; 32], der: &[u8]) -> Vec<u8> {
+        let mut e = Vec::with_capacity(33 + 32 + der.len());
+        e.extend_from_slice(key.to_encoded_point(true).as_bytes());
+        e.extend_from_slice(prehash);
+        e.extend_from_slice(der);
+        e
+    }
+
+    pub(crate) fn seen(e: &[u8]) -> bool {
+        set().lock().map(|s| s.contains(e)).unwrap_or(false)
+    }
+
+    /// Record a signature that has just verified. Call only after success.
+    pub(crate) fn remember(e: Vec<u8>) {
+        if let Ok(mut s) = set().lock() {
+            if s.len() >= CAP {
+                s.clear();
+            }
+            s.insert(e);
+        }
+    }
+}
+
+/// Public keys decoded from SEC1 bytes, remembered by those exact bytes.
+///
+/// Decoding is a pure function of public input (a compressed key costs a
+/// field square root, an uncompressed one an on-curve check), and the mesh
+/// verifies the same few peer keys on every message. Only successful decodes
+/// are kept; any other byte string misses and is decoded in full. Bounded: at
+/// [`key_memo::CAP`] entries the map is cleared and refills.
+mod key_memo {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    use p256::ecdsa::VerifyingKey;
+
+    pub(crate) const CAP: usize = 1024;
+
+    fn map() -> &'static Mutex<HashMap<Vec<u8>, VerifyingKey>> {
+        static MAP: OnceLock<Mutex<HashMap<Vec<u8>, VerifyingKey>>> = OnceLock::new();
+        MAP.get_or_init(Default::default)
+    }
+
+    /// `VerifyingKey::from_sec1_bytes`, remembered.
+    pub(crate) fn from_sec1(sec1: &[u8]) -> Result<VerifyingKey, p256::ecdsa::Error> {
+        if let Some(vk) = map().lock().ok().and_then(|m| m.get(sec1).cloned()) {
+            return Ok(vk);
+        }
+        let vk = VerifyingKey::from_sec1_bytes(sec1)?;
+        if let Ok(mut m) = map().lock() {
+            if m.len() >= CAP {
+                m.clear();
+            }
+            m.insert(sec1.to_vec(), vk.clone());
+        }
+        Ok(vk)
+    }
 }
 
 /// Verify a signature using a JWK public key.
@@ -254,11 +406,7 @@ pub fn verify_signature(
     signature_der: &[u8],
 ) -> Result<(), IdentityError> {
     let verifying_key = public_key_from_jwk(public_key_jwk)?;
-    let signature =
-        Signature::from_der(signature_der).map_err(|_| IdentityError::InvalidSignature)?;
-    verifying_key
-        .verify(challenge, &signature)
-        .map_err(|_| IdentityError::VerificationFailed)
+    verify_der(&verifying_key, challenge, signature_der)
 }
 
 /// Verify a DER-encoded ECDSA-P256-SHA256 signature against an SEC1
@@ -273,13 +421,9 @@ pub fn verify_signature_sec1(
     challenge: &[u8],
     signature_der: &[u8],
 ) -> Result<(), IdentityError> {
-    let verifying_key = VerifyingKey::from_sec1_bytes(public_key_sec1)
+    let verifying_key = key_memo::from_sec1(public_key_sec1)
         .map_err(|_| IdentityError::InvalidSec1("malformed SEC1 P-256 point".into()))?;
-    let signature =
-        Signature::from_der(signature_der).map_err(|_| IdentityError::InvalidSignature)?;
-    verifying_key
-        .verify(challenge, &signature)
-        .map_err(|_| IdentityError::VerificationFailed)
+    verify_der(&verifying_key, challenge, signature_der)
 }
 
 // ─── JWK round-trip ──────────────────────────────────────────────────────────
@@ -325,6 +469,23 @@ pub fn public_key_from_jwk(jwk: &JwkPublicKey) -> Result<VerifyingKey, IdentityE
         )));
     }
 
+    // Fast path: both coordinates decode to exactly 32 bytes, straight into
+    // the SEC1 buffer. Anything else takes the original path below, so every
+    // error is reported exactly as before.
+    let mut sec1 = [0u8; 65];
+    sec1[0] = 0x04;
+    let mut xb = [0u8; 48];
+    let mut yb = [0u8; 48];
+    if let (Ok(32), Ok(32)) = (
+        URL_SAFE_NO_PAD.decode_slice(jwk.x.as_bytes(), &mut xb),
+        URL_SAFE_NO_PAD.decode_slice(jwk.y.as_bytes(), &mut yb),
+    ) {
+        sec1[1..33].copy_from_slice(&xb[..32]);
+        sec1[33..].copy_from_slice(&yb[..32]);
+        return key_memo::from_sec1(&sec1)
+            .map_err(|_| IdentityError::InvalidJwk("invalid P-256 point".to_string()));
+    }
+
     let x = URL_SAFE_NO_PAD.decode(&jwk.x)?;
     let y = URL_SAFE_NO_PAD.decode(&jwk.y)?;
 
@@ -347,7 +508,6 @@ pub fn public_key_from_jwk(jwk: &JwkPublicKey) -> Result<VerifyingKey, IdentityE
 
 /// Convert JWK to SEC1 bytes (inverse of [`public_key_to_jwk`]).
 pub fn public_key_from_jwk_to_sec1(jwk: &JwkPublicKey) -> Result<Vec<u8>, IdentityError> {
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
     let vk = public_key_from_jwk(jwk)?;
     Ok(vk.to_encoded_point(false).as_bytes().to_vec())
 }
@@ -546,7 +706,9 @@ pub fn verify_did_document_self_signature(doc: &DidDocument) -> Result<(), Ident
     let canonical = canonicalize::canonicalize_for_signing_unsigned(doc)
         .map_err(|e| IdentityError::InvalidJwk(format!("canonicalize: {e}")))?;
 
-    verify_signature(&root_method.public_key_jwk, &canonical, &signature_der)
+    // A document is verified on every read of it: remember the ones that passed.
+    let verifying_key = public_key_from_jwk(&root_method.public_key_jwk)?;
+    verify_der_remembered(&verifying_key, &canonical, &signature_der)
 }
 
 #[cfg(test)]
@@ -963,5 +1125,139 @@ mod tests {
             verify_did_document_self_signature(&doc_b_with_a_proof),
             Err(IdentityError::VerificationFailed)
         ));
+    }
+}
+
+/// The signing and verification fast paths against p256's own `SigningKey` and
+/// `VerifyingKey`: same bytes out, same accept/reject decisions.
+#[cfg(test)]
+mod parity {
+    use super::*;
+    use p256::ecdsa::signature::{Signer as _, Verifier as _};
+    use p256::elliptic_curve::ops::Neg;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn bytes<const N: usize>(&mut self) -> [u8; N] {
+            let mut out = [0u8; N];
+            for b in out.iter_mut() {
+                *b = self.next() as u8;
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn signatures_are_byte_identical_to_signing_key() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut edges = vec![[0u8; 32], [0xff; 32]];
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        edges.push(one);
+        // n - 1 (the largest valid scalar) and n (the first invalid one).
+        let n_minus_1 = hex32("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550");
+        let n = hex32("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+        edges.push(n_minus_1);
+        edges.push(n);
+        for i in 0..300 {
+            let key: [u8; 32] = if i < edges.len() { edges[i] } else { rng.bytes() };
+            let msg: Vec<u8> = (0..(i % 97)).map(|_| rng.next() as u8).collect();
+            let ours = sign_with_private_key(&key, &msg);
+            match SigningKey::from_bytes((&key).into()) {
+                Ok(sk) => {
+                    let theirs: Signature = sk.sign(&msg);
+                    assert_eq!(ours.unwrap(), theirs.to_der().as_bytes(), "key {i}");
+                }
+                Err(_) => assert!(matches!(ours, Err(IdentityError::InvalidPrivateKey)), "key {i}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_of_the_wrong_length_is_an_error_not_a_panic() {
+        for len in [0, 1, 31, 33, 64, 65] {
+            let key = vec![7u8; len];
+            assert!(matches!(sign_with_private_key(&key, b"m"), Err(IdentityError::InvalidPrivateKey)), "{len}");
+        }
+    }
+
+    fn hex32(h: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn verification_decides_exactly_as_p256() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for i in 0..120 {
+            let (sk_bytes, pk) = keypair_from_scalar_bytes(&rng.bytes()).unwrap();
+            let sk = SigningKey::from_bytes(sk_bytes.as_slice().into()).unwrap();
+            let vk = VerifyingKey::from_sec1_bytes(&pk).unwrap();
+            let pk_c = vk.to_encoded_point(true).as_bytes().to_vec();
+            let jwk = public_key_to_jwk(&pk).unwrap();
+            let msg: Vec<u8> = (0..(i % 61)).map(|_| rng.next() as u8).collect();
+            let sig: Signature = sk.sign(&msg);
+            let (r, s) = sig.split_scalars();
+            let high_s = Signature::from_scalars(*r, s.neg()).unwrap();
+            let other: Signature = sk.sign(b"something else");
+            let mut flipped = sig.to_der().as_bytes().to_vec();
+            let last = flipped.len() - 1;
+            flipped[last] ^= 1;
+            for (label, der) in [
+                ("valid", sig.to_der().as_bytes().to_vec()),
+                ("high-s twin", high_s.to_der().as_bytes().to_vec()),
+                ("other message", other.to_der().as_bytes().to_vec()),
+                ("flipped", flipped),
+            ] {
+                let theirs = Signature::from_der(&der).map(|s| vk.verify(&msg, &s).is_ok());
+                // Twice each: the second goes through the remembered key.
+                for _ in 0..2 {
+                    for ours in [
+                        verify_signature_sec1(&pk, &msg, &der),
+                        verify_signature_sec1(&pk_c, &msg, &der),
+                        verify_signature(&jwk, &msg, &der),
+                    ] {
+                        match &theirs {
+                            Ok(true) => assert!(ours.is_ok(), "{i} {label}"),
+                            Ok(false) => assert!(matches!(ours, Err(IdentityError::VerificationFailed)), "{i} {label}"),
+                            Err(_) => assert!(matches!(ours, Err(IdentityError::InvalidSignature)), "{i} {label}"),
+                        }
+                    }
+                }
+            }
+            // A remembered key never vouches for another key's signature.
+            let (_, pk2) = keypair_from_scalar_bytes(&rng.bytes()).unwrap();
+            assert!(verify_signature_sec1(&pk2, &msg, sig.to_der().as_bytes()).is_err());
+        }
+        // Malformed keys are refused the same way, remembered or not.
+        for _ in 0..2 {
+            assert!(matches!(verify_signature_sec1(&[4u8; 65], b"m", &[0x30, 0]), Err(IdentityError::InvalidSec1(_))));
+            assert!(matches!(verify_signature_sec1(&[], b"m", &[0x30, 0]), Err(IdentityError::InvalidSec1(_))));
+        }
+    }
+
+    #[test]
+    fn a_jwk_reads_the_same_key_and_errors_on_either_path() {
+        let (_, pk) = keypair_from_scalar_bytes(&[9u8; 32]).unwrap();
+        let jwk = public_key_to_jwk(&pk).unwrap();
+        assert_eq!(public_key_from_jwk_to_sec1(&jwk).unwrap(), pk);
+        let mut long = jwk.clone();
+        long.x.push_str("AAAA");
+        let mut huge = jwk.clone();
+        huge.y = "A".repeat(200);
+        let mut junk = jwk.clone();
+        junk.x = "!!!".into();
+        for bad in [long, huge, junk] {
+            assert!(public_key_from_jwk(&bad).is_err());
+        }
     }
 }

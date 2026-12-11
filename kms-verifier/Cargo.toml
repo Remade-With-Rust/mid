@@ -1,6 +1,6 @@
 [package]
 name = "kms-verifier"
-version = "0.2.0"
+version = "0.2.2"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
 edition = "2021"
@@ -22,6 +22,8 @@ kms-types = { path = "../kms-types", version = "0.2.0" }
 # - `std` for `std::error::Error` impls on the error types.
 # - prehash verify (`PrehashVerifier` trait) is in the default ecdsa surface.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# ECDSA verification with a precomputed generator table (verify only; see the crate).
+mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.0" }
 # did:mata:<base58(compressed pubkey)> — the key ↔ DID binding for genesis.
 bs58 = "0.5"
 

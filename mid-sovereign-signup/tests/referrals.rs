@@ -49,16 +49,16 @@ fn referrals_are_recorded_once_counted_from_records_and_reported() {
     s.import_user(&user(2, "carol", NOW - 80 * 86_400, json!({"referred_by": "Alice", "referral_count": 0})), NOW).unwrap();
     // New sign-ups: the client applies `referral_code` right after the first verify.
     let bob = s.import_user(&user(3, "bob", NOW, json!({})), NOW).unwrap();
-    s.set_own_metadata(&t(), &bob.id, md(json!({"referral_code": "ALICE", "full_name": "Bob"})), NOW + 5).unwrap();
+    s.set_own_metadata(&t(), &bob.id, md(json!({"referral_code": "ALICE", "full_name": "Bob"})), &[], NOW + 5).unwrap();
     let dave = s.import_user(&user(4, "dave", NOW, json!({})), NOW).unwrap();
-    s.set_own_metadata(&t(), &dave.id, md(json!({"referral_code": "bob"})), NOW + 5).unwrap();
+    s.set_own_metadata(&t(), &dave.id, md(json!({"referral_code": "bob"})), &[], NOW + 5).unwrap();
     // Gaming attempts: self-referral, forging the key, a late code, re-pointing.
     let eve = s.import_user(&user(5, "eve", NOW, json!({})), NOW).unwrap();
-    s.set_own_metadata(&t(), &eve.id, md(json!({"referral_code": "eve"})), NOW + 5).unwrap();
-    s.set_own_metadata(&t(), &eve.id, md(json!({"referred_by": "alice", "referral_percent": 90})), NOW + 6).unwrap();
+    s.set_own_metadata(&t(), &eve.id, md(json!({"referral_code": "eve"})), &[], NOW + 5).unwrap();
+    s.set_own_metadata(&t(), &eve.id, md(json!({"referred_by": "alice", "referral_percent": 90})), &[], NOW + 6).unwrap();
     let old = s.import_user(&user(6, "frank", NOW - 10 * 86_400, json!({})), NOW).unwrap();
-    s.set_own_metadata(&t(), &old.id, md(json!({"referral_code": "alice"})), NOW).unwrap();
-    s.set_own_metadata(&t(), &bob.id, md(json!({"referral_code": "dave"})), NOW + REFERRAL_WINDOW_SECS / 2).unwrap();
+    s.set_own_metadata(&t(), &old.id, md(json!({"referral_code": "alice"})), &[], NOW).unwrap();
+    s.set_own_metadata(&t(), &bob.id, md(json!({"referral_code": "dave"})), &[], NOW + REFERRAL_WINDOW_SECS / 2).unwrap();
 
     let a = s.referral_stats(&t(), &alice.id).unwrap();
     assert_eq!(a.referral_count, 2, "carol (migrated) + bob (new)");
@@ -79,7 +79,7 @@ fn referrals_are_recorded_once_counted_from_records_and_reported() {
 
     // The operator sets a share; the user's next update keeps it.
     s.set_referral_percent(&t(), &bob.id, 20.0, NOW + 10).unwrap();
-    s.set_own_metadata(&t(), &bob.id, md(json!({"referral_percent": 99})), NOW + 11).unwrap();
+    s.set_own_metadata(&t(), &bob.id, md(json!({"referral_percent": 99})), &[], NOW + 11).unwrap();
     assert_eq!(s.referral_stats(&t(), &bob.id).unwrap().referral_percent, 20.0);
     assert!(s.set_referral_percent(&t(), &bob.id, 101.0, NOW).is_err());
 }

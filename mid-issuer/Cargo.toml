@@ -1,6 +1,6 @@
 [package]
 name = "mid-issuer"
-version = "0.2.0"
+version = "0.2.1"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
@@ -19,8 +19,10 @@ kms-types = { path = "../kms-types", version = "0.2.0" }
 # Provides the DeviceSigner trait for the JWS outer signature. The actual
 # signing key is platform-specific (Secure Enclave on iOS, StrongBox on
 # Android, vault-loaded software key in the extension) and lives in
-# packages/ui. This crate only depends on the trait, never the impl.
-kms-client = { path = "../kms-client", version = "0.2.0" }
+# packages/ui. This crate only depends on the trait, never the impl, so it
+# leaves kms-client's HTTP client (and its reqwest/rustls/ring) off: mid-verify
+# and mata-sign build verify-only with no C in the graph.
+kms-client = { path = "../kms-client", version = "0.2.1", default-features = false }
 
 # JSON serialization. The mID JWT payload is JSON-based per RFC 7519.
 serde = { version = "1", features = ["derive"] }
@@ -42,7 +44,7 @@ hex = "0.4"
 # Round-trip tests use pretty-printed JSON for readable failures.
 serde_json = "1"
 # In-memory signer for tests (ships with kms-client as a test helper).
-kms-client = { path = "../kms-client", version = "0.2.0" }
+kms-client = { path = "../kms-client", version = "0.2.1" }
 # p256 directly so tests can construct a SigningKey from a deterministic
 # seed (kms-client's InMemoryDeviceSigner::generate convenience method has
 # a pre-existing dep-resolution issue; using `new` with an explicit key
