@@ -69,6 +69,8 @@ const VM_TYPE_P256: &str = "EcdsaSecp256r1VerificationKey2019";
 
 // Re-export the signer trait so callers don't need a separate `use`.
 pub use mid_issuer::DeviceSigner;
+// Roster v2 (ADR 0017): what a verifier of statements passes to [`verify_statement_pq`].
+pub use mid_verify::{PqAnchor, PqRosterProofs, PqRosterStatus};
 
 // ─── The signed envelope ─────────────────────────────────────────────────────
 
@@ -590,6 +592,32 @@ impl VerifiedStatement {
 /// mID verification, this is a pure function: no I/O, no clock read, no remote
 /// calls.
 pub fn verify_statement(token: &str, opts: &VerifyOptions) -> Result<VerifiedStatement, VerifyError> {
+    verify_statement_inner(token, opts, None).map(|(verified, _)| verified)
+}
+
+/// [`verify_statement`] plus the roster v2 post-quantum checks (ADR 0017),
+/// exactly as `mid_verify::verify_mid_response_pq` runs them for sign-in.
+///
+/// `proofs` is the signer's `PqRosterProofs` (its `token` proof signs this
+/// statement's JWS signing input); `anchor` is what the verifier recorded for
+/// the signer. A signer the verifier recorded as bound that does not prove it
+/// again fails with `mid_verify::VerifyError::PqDowngrade` (as
+/// [`VerifyError::Crypto`]).
+pub fn verify_statement_pq(
+    token: &str,
+    opts: &VerifyOptions,
+    proofs: Option<&mid_verify::PqRosterProofs>,
+    anchor: mid_verify::PqAnchor,
+) -> Result<(VerifiedStatement, mid_verify::PqRosterStatus), VerifyError> {
+    verify_statement_inner(token, opts, Some((proofs, anchor)))
+        .map(|(verified, status)| (verified, status.expect("asked for a post-quantum status")))
+}
+
+fn verify_statement_inner(
+    token: &str,
+    opts: &VerifyOptions,
+    pq_request: Option<(Option<&mid_verify::PqRosterProofs>, mid_verify::PqAnchor)>,
+) -> Result<(VerifiedStatement, Option<mid_verify::PqRosterStatus>), VerifyError> {
     // 1. Structural: split + header.
     let parts = checks::split_jws(token)?;
     checks::validate_jws_header(&parts.header_bytes)?;
@@ -632,6 +660,17 @@ pub fn verify_statement(token: &str, opts: &VerifyOptions) -> Result<VerifiedSta
     checks::roster_chain_hashes(&synthetic, &mut roster_hashes)?;
     checks::check_current_vm_in_head(&synthetic)?;
     checks::check_jws_signature(&synthetic, parts.signing_input, parts.signature_b64)?;
+    let pq_status = match pq_request {
+        None => None,
+        Some((proofs, anchor)) => Some(mid_verify::pq::check_pq_against_anchor(
+            &synthetic.iss,
+            &synthetic.embedded_genesis_roster,
+            &synthetic.embedded_roster_chain,
+            proofs,
+            anchor,
+            parts.signing_input,
+        )?),
+    };
 
     // 4. Freshness + binding (statement-specific policy).
     if let Some(exp) = stmt.exp {
@@ -668,7 +707,7 @@ pub fn verify_statement(token: &str, opts: &VerifyOptions) -> Result<VerifiedSta
         .as_slice()
         .try_into()
         .map_err(|_| VerifyError::Malformed(format!("content_hash is {} bytes, want 32", hash_vec.len())))?;
-    Ok(VerifiedStatement {
+    let verified = VerifiedStatement {
         did: synthetic.iss,
         content_hash,
         content_type: stmt.content_type,
@@ -680,5 +719,6 @@ pub fn verify_statement(token: &str, opts: &VerifyOptions) -> Result<VerifiedSta
         context: stmt.context,
         preview: stmt.content_preview,
         platform_binding: stmt.platform_binding,
-    })
+    };
+    Ok((verified, pq_status))
 }

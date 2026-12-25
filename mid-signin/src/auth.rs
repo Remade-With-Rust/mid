@@ -29,12 +29,25 @@ impl Authenticator {
 
     /// A process-local authenticator backed by in-memory stores. Anchors and
     /// live nonces vanish on restart — fine for development; production
-    /// wants `RedbStore` or custom trait impls over the app's database.
+    /// wants `RedbStore` (feature `redb-store`) or custom trait impls over
+    /// the app's database, so rollback and fork detection survive a restart.
+    ///
+    /// Both stores have ceilings: [`crate::DEFAULT_MAX_LIVE_NONCES`] live
+    /// nonces and [`crate::DEFAULT_MAX_ANCHORED_DIDS`] anchored DIDs. Past the
+    /// second, a DID it has never seen is refused
+    /// ([`RpError::AnchorCapacity`]) until the process restarts; DIDs it
+    /// already anchors keep signing in.
     pub fn in_memory() -> Self {
         Self {
             nonces: Arc::new(InMemoryNonceStore::new()),
             anchors: Arc::new(InMemoryAnchorStore::new()),
         }
+    }
+
+    /// The anchor store, for flows that read an anchor before verifying (the
+    /// post-quantum proof completion, [`crate::complete_pq_proofs`]).
+    pub fn anchors(&self) -> &dyn AnchorStore {
+        self.anchors.as_ref()
     }
 
     /// Issue a fresh single-use nonce to embed in a sign-in request.
@@ -51,15 +64,14 @@ impl Authenticator {
     /// 3. Check the DID's genesis anchor and version monotonicity, recording
     ///    the new high-water version.
     pub fn authenticate(&self, jwt: &str, params: &VerifyParams) -> Result<RpSession, RpError> {
-        let session = verify(jwt, params)?;
+        let mut session = verify(jwt, params)?;
         if !self
             .nonces
             .consume(&params.expected_nonce, params.now_unix_secs)?
         {
             return Err(RpError::NonceRejected);
         }
-        self.anchors
-            .check_and_update(&session.did, &session.presented_roster())?;
+        self.check_anchor(&mut session)?;
         Ok(session)
     }
 
@@ -98,14 +110,101 @@ impl Authenticator {
                 return Err(e.into());
             }
         };
-        let session = RpSession::from_verified(verified);
+        let mut session = RpSession::from_verified(verified);
         if !self.nonces.consume(&nonce, now_unix_secs)? {
             return Err(RpError::NonceRejected);
         }
-        self.anchors
-            .check_and_update(&session.did, &session.presented_roster())?;
+        self.check_anchor(&mut session)?;
         Ok(session)
     }
+
+    /// [`Authenticator::authenticate_with_embedded_nonce`] plus the roster v2
+    /// post-quantum checks (ADR 0017), with `proofs` from the sign-in body.
+    ///
+    /// The DID's post-quantum anchor is read first (keyed by the token's
+    /// unverified `iss`, a lookup key only, like the nonce), so the verifier
+    /// knows whether proofs are mandatory. A proved binding is recorded by
+    /// the anchor store; a DID recorded as bound that does not prove it again
+    /// fails with [`RpError::PqDowngrade`] (or the verifier's own error).
+    pub fn authenticate_with_embedded_nonce_pq(
+        &self,
+        jwt: &str,
+        proofs: Option<&mid_verify::PqRosterProofs>,
+        expected_audience: &str,
+        now_unix_secs: u64,
+        max_iat_skew_secs: u64,
+    ) -> Result<RpSession, RpError> {
+        let anchor = self.anchors.pq_anchor(&peek_issuer(jwt)?)?;
+        let verify = |proofs| {
+            mid_verify::verify_mid_response_echoed_nonce_pq(jwt, expected_audience, now_unix_secs, max_iat_skew_secs, proofs, anchor)
+        };
+        let first = verify(proofs);
+        // During the rollout a DID this RP never recorded as bound may arrive
+        // with proofs that do not check out yet (a publish still in flight).
+        // That sign-in proceeds unproven, as before the binding, and records
+        // nothing. Once a binding is recorded there is no fallback.
+        let first = match first {
+            Err(e) if proofs.is_some() && anchor.bound_at.is_none() && is_pq_proof_error(&e) => verify(None),
+            other => other,
+        };
+        let (verified, nonce, status) = match first {
+            Ok(v) => v,
+            Err(mid_verify::VerifyError::PqDowngrade { bound_at }) => {
+                return Err(RpError::PqDowngrade { did: peek_issuer(jwt)?, bound_at });
+            }
+            Err(e) => {
+                peek_nonce(jwt)?;
+                return Err(e.into());
+            }
+        };
+        let mut session = RpSession::from_verified_pq(verified, status);
+        if !self.nonces.consume(&nonce, now_unix_secs)? {
+            return Err(RpError::NonceRejected);
+        }
+        self.check_anchor(&mut session)?;
+        Ok(session)
+    }
+
+    /// The anchor store's check and update for a verified `session`. The
+    /// store sees the same [`RpSession::presented_roster`], lent from the
+    /// session rather than cloned from it, since the session owns its
+    /// roster hashes and keeps them after the call.
+    fn check_anchor(&self, session: &mut RpSession) -> Result<(), RpError> {
+        session.with_presented_roster(|did, presented| self.anchors.check_and_update(did, presented))
+    }
+}
+
+/// A failure of the post-quantum proofs themselves (not the token, not the
+/// roster's shape, not a downgrade): what a sign-in may retry without proofs
+/// for a DID this RP has not recorded as bound.
+pub(crate) fn is_pq_proof_error(e: &mid_verify::VerifyError) -> bool {
+    use mid_verify::VerifyError::*;
+    matches!(
+        e,
+        PqProofDidMismatch
+            | PqProofMissing { .. }
+            | PqProofUnexpected { .. }
+            | PqProofMalformed { .. }
+            | PqSignerNotInRoster { .. }
+            | PqCommitmentMismatch { .. }
+            | PqSignatureInvalid { .. }
+            | PqRootSignatureMissing { .. }
+            | PqNewKeySignatureMissing { .. }
+            | PqTokenProofMissing
+    )
+}
+
+/// Read the `iss` (the DID) from a token **without verifying it**: a key to
+/// look the DID's anchor up by, never an identity.
+pub(crate) fn peek_issuer(jwt: &str) -> Result<String, RpError> {
+    #[derive(Deserialize)]
+    struct IssOnly {
+        iss: String,
+    }
+    let payload_b64 = jwt.split('.').nth(1).ok_or(RpError::MalformedToken)?;
+    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).map_err(|_| RpError::MalformedToken)?;
+    let peeked: IssOnly = serde_json::from_slice(&payload_bytes).map_err(|_| RpError::MalformedToken)?;
+    Ok(peeked.iss)
 }
 
 /// Read the echoed `nonce` from a JWS compact-form mID token **without

@@ -20,7 +20,8 @@
 //! 5. Chain entry versions MUST strictly increase.
 //! 6. Current VM's `controller` MUST equal the snapshot DID.
 //! 7. Current VM MUST appear in the head roster (last chain entry's VMs,
-//!    or genesis's VMs if the chain is empty).
+//!    or genesis's VMs if the chain is empty), whole: id, type, controller
+//!    and key, as `mid-verify` checks it.
 //!
 //! Cryptographic checks (genesis signature, chain signatures, JWT
 //! signature) are NOT performed here — those happen at the verifier
@@ -181,7 +182,8 @@ pub fn assemble_identity_snapshot(
         Some(head) => &head.verification_methods,
         None => &genesis_roster.verification_methods,
     };
-    if !head_vms.iter().any(|vm| vm.id == current_verification_method.id) {
+    // The whole method (id, type, controller, key), as mid-verify checks it.
+    if !head_vms.iter().any(|vm| current_verification_method.is_method(vm)) {
         return Err(SnapshotError::CurrentVmNotInHeadRoster {
             vm_id: current_verification_method.id.clone(),
         });
@@ -455,6 +457,30 @@ mod tests {
                 assert!(vm_id.ends_with("#dev-phone"));
             }
             other => panic!("expected CurrentVmNotInHeadRoster, got {other:?}"),
+        }
+    }
+
+    /// Rule 7 compares the whole method, as mid-verify does: a current method
+    /// whose id is rostered but whose key, type, or head controller differs
+    /// is not in the head roster.
+    #[test]
+    fn rejects_current_vm_with_a_rostered_id_and_another_method() {
+        let did = "did:mata:abc".to_string();
+        let changes: [fn(&mut EmbeddedVerificationMethod, &mut EmbeddedGenesisRoster); 3] = [
+            |vm, _| vm.public_key_multibase = "zFake-other-key".into(),
+            |vm, _| vm.vm_type = "JsonWebKey2020".into(),
+            |_, genesis| genesis.verification_methods[0].controller = "did:mata:other".into(),
+        ];
+        for change in changes {
+            let mut vm = make_embedded_vm(&did, "dev-laptop");
+            let mut genesis = make_genesis(&did, "dev-laptop");
+            change(&mut vm, &mut genesis);
+            match assemble_identity_snapshot(did.clone(), genesis, vec![], vm, empty_claims()) {
+                Err(SnapshotError::CurrentVmNotInHeadRoster { vm_id }) => {
+                    assert_eq!(vm_id, "did:mata:abc#dev-laptop");
+                }
+                other => panic!("expected CurrentVmNotInHeadRoster, got {other:?}"),
+            }
         }
     }
 

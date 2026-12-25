@@ -20,7 +20,9 @@ pub enum MidIssuerError {
     /// The current verification method is not present in the head roster
     /// (either the head of `roster_chain`, or `genesis_roster` if the
     /// chain is empty). Indicates the signer is on a revoked or stale
-    /// device and the wallet's roster cache is out of sync.
+    /// device and the wallet's roster cache is out of sync. The whole method
+    /// is compared (id, type, controller and key), as `mid-verify` does, so
+    /// a rostered id with another key is this error too.
     #[error(
         "current verification method `{0}` is not in the head roster — signer is not a current authorized device"
     )]

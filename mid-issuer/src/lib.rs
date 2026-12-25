@@ -56,6 +56,7 @@ pub mod canonical;
 mod error;
 mod issuer;
 pub mod jws;
+pub mod pq;
 pub mod snapshot;
 mod types;
 

@@ -69,20 +69,29 @@
 //! 8. Atomic nonce consume (the single state mutation)
 //! 9. Tamper check: stored envelope must equal embedded envelope
 //!
+//! Steps 8 and 9 are one store call ([`NonceStore::consume_issued`]): the
+//! nonce is taken only when the stored envelope equals the embedded one.
+//!
 //! A failure at any step short-circuits; a non-final failure never consumes
 //! the nonce, so a corrupted network packet doesn't burn the user's only
-//! retry opportunity.
+//! retry opportunity, and an envelope altered by someone else doesn't burn
+//! it either.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 mod in_memory;
+mod keys;
 mod traits;
+mod verified;
 mod verifier;
 
 pub use in_memory::{InMemoryDidResolver, InMemoryNonceStore};
 pub use traits::{Clock, DidResolver, NonceGenerator, NonceStore, SystemClock, SystemNonceGenerator};
-pub use verifier::{VerifiedIdentity, VerifiedRosterUpdate, Verifier, did_from_pubkey_sec1, pubkey_sec1_from_did, verify_genesis};
+pub use verifier::{
+    did_from_pubkey_sec1, pubkey_sec1_from_did, verify_genesis, verify_genesis_v2, verify_pq_roster_proof,
+    VerifiedIdentity, VerifiedRosterUpdate, Verifier,
+};
 
 // Re-exported so callers don't need to depend on kms-types directly when
 // they only consume the verifier's surface.

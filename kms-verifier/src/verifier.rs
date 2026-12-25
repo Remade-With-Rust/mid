@@ -4,9 +4,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use kms_types::{
-    is_valid_did, NonceEnvelope, RosterUpdate, SignedAssertion, VerifyError,
-    ROSTER_SIGNED_AT_TOLERANCE_SECS,
+    is_valid_did, NonceEnvelope, PqKeys, RosterUpdate, RosterUpdateV2, SignedAssertion,
+    VerifyError, PQ_ROSTER_PAIR_CONTEXT, PQ_ROSTER_ROOT_CONTEXT, ROSTER_SIGNED_AT_TOLERANCE_SECS,
 };
+use mata_ecdsa::PreparedKey;
 use p256::ecdsa::{Signature, VerifyingKey};
 
 use crate::{Clock, DidResolver, NonceGenerator, NonceStore, SystemClock, SystemNonceGenerator};
@@ -133,7 +134,10 @@ impl Verifier {
             audience: self.audience.clone(),
             purpose: purpose.to_string(),
             issued_at: now,
-            expires_at: now + self.nonce_ttl_secs,
+            // Saturating: an oversized TTL is refused by `validate` below
+            // (InvalidTimestamps, as `with_nonce_ttl_secs` promises) rather
+            // than overflowing here.
+            expires_at: now.saturating_add(self.nonce_ttl_secs),
             issuer: self.issuer.clone(),
         };
         // Shape sanity-check the envelope we just minted. If this fails,
@@ -183,13 +187,15 @@ impl Verifier {
             return Err(VerifyError::IssuerMismatch);
         }
 
-        // 5. Resolve DID document.
-        let did_doc = self.resolver.resolve(&env.did).await?;
+        // 5. Resolve DID document (only its roster version and this
+        //    device's key are read).
+        let (roster_version, pubkey) = self
+            .resolver
+            .resolve_signer(&env.did, &assertion.device_id)
+            .await?;
 
         // 6. Find device in roster.
-        let entry = did_doc
-            .find_entry(&assertion.device_id)
-            .ok_or(VerifyError::DeviceNotInRoster)?;
+        let pubkey = pubkey.ok_or(VerifyError::DeviceNotInRoster)?;
 
         // 7. Verify ECDSA P-256 signature against the canonical bytes of the
         //    embedded envelope.
@@ -205,51 +211,41 @@ impl Verifier {
         //
         //    `VerifyingKey::from_sec1_bytes` validates the point is on the
         //    curve and is not the identity — required for ECDSA safety.
-        let verifying_key = VerifyingKey::from_sec1_bytes(&entry.pubkey)
-            .map_err(|_| VerifyError::SignatureInvalid)?;
-        let sig_bytes: [u8; 64] = assertion
-            .signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| VerifyError::SignatureInvalid)?;
-        let signature =
-            Signature::from_slice(&sig_bytes).map_err(|_| VerifyError::SignatureInvalid)?;
-        // Reject high-s signatures explicitly. `normalize_s` returns Some(new)
-        // if the input is high-s, in which case we reject; None if already low.
-        if signature.normalize_s().is_some() {
-            return Err(VerifyError::SignatureInvalid);
-        }
+        //    `roster_key` is that decode, remembered by the exact bytes.
+        //    `verify_es256` checks the length, the scalars and low-s, then
+        //    the signature itself.
+        let verifying_key = roster_key(&pubkey)?;
         let canonical = env.canonical_bytes();
-        mata_ecdsa::verify_prehash(&verifying_key, &canonical, &signature)
-            .map_err(|_| VerifyError::SignatureInvalid)?;
+        verify_es256(&pubkey, &verifying_key, &canonical, &assertion.signature)?;
 
         // 8. Consume the nonce (atomic check-and-delete). This is the one
         //    state mutation. By placing it after the signature verification
         //    we avoid burning a nonce on a corrupted-network-packet failure.
-        let nonce_bytes: [u8; 32] = env
-            .nonce
-            .as_slice()
-            .try_into()
-            .map_err(|_| VerifyError::MalformedNonce)?;
+        //
+        // 9. Tamper check, in the same store call: the envelope the verifier
+        //    issued must equal the envelope embedded in the signed
+        //    assertion. Defends against the case where a client signs a
+        //    forged envelope that happens to share the issued random bytes
+        //    but tampered audience/purpose/timestamps. Without this check,
+        //    the signature verifies against the embedded (tampered) bytes but
+        //    the user authorized something else.
+        //
+        //    The comparison needs the stored envelope, so it cannot run
+        //    before the store is asked; `consume_issued` takes the nonce only
+        //    when the two match. Before, the nonce was taken first, so an
+        //    envelope signed by any rostered device of any DID, carrying
+        //    someone else's nonce bytes, burned that person's nonce and only
+        //    then failed MalformedEnvelope. The errors are the same as before:
+        //    MalformedNonce, NonceNotFound, NonceExpired, then
+        //    MalformedEnvelope.
         let now = self.clock.now_secs();
-        let stored = self.nonce_store.consume(&nonce_bytes, now).await?;
-
-        // 9. Tamper check: the envelope the verifier issued must equal the
-        //    envelope embedded in the signed assertion. Defends against the
-        //    case where a client signs a forged envelope that happens to
-        //    share the issued random bytes but tampered audience/purpose/
-        //    timestamps. Without this check, the signature verifies against
-        //    the embedded (tampered) bytes but the user authorized something
-        //    else.
-        if stored != *env {
-            return Err(VerifyError::MalformedEnvelope);
-        }
+        self.nonce_store.consume_issued(env, now).await?;
 
         Ok(VerifiedIdentity {
             did: env.did.clone(),
             device_id: assertion.device_id.clone(),
             purpose: env.purpose.clone(),
-            roster_version: did_doc.roster_version,
+            roster_version,
         })
     }
 
@@ -286,38 +282,55 @@ impl Verifier {
     ) -> Result<VerifiedRosterUpdate, VerifyError> {
         // 1. Shape.
         update.validate()?;
+        self.verify_roster_update_over(update, update.canonical_bytes()).await
+    }
 
+    /// Verify a v2 roster envelope (ADR 0017 §5): every check of
+    /// [`Self::verify_roster_update`] over the v2 canonical bytes, then the
+    /// post-quantum proof against `prior_pq`, the keys the registry holds for
+    /// the DID now (`None` if it holds none: this envelope is the binding).
+    ///
+    /// The caller (the registry) is the anchor: it passes the stored keys, and
+    /// refuses a v1 envelope for a DID that has some.
+    pub async fn verify_roster_update_v2(
+        &self,
+        update: &RosterUpdateV2,
+        prior_pq: Option<&PqKeys>,
+    ) -> Result<VerifiedRosterUpdate, VerifyError> {
+        update.validate()?;
+        let canonical = update.canonical_bytes();
+        let verified = self.verify_roster_update_over(&update.update, canonical).await?;
+        verify_pq_roster_proof(update, &canonical, prior_pq)?;
+        Ok(verified)
+    }
+
+    /// Checks 2 to 6 of [`Self::verify_roster_update`], with the ES256
+    /// signature verified over `canonical` (v1 or v2 bytes).
+    async fn verify_roster_update_over(
+        &self,
+        update: &RosterUpdate,
+        canonical: [u8; 32],
+    ) -> Result<VerifiedRosterUpdate, VerifyError> {
         // 2. Resolve current DID document.
-        let did_doc = self.resolver.resolve(&update.did).await?;
+        //    Only its roster version and the signer's key are read.
+        let (roster_version, signer_pubkey) = self
+            .resolver
+            .resolve_signer(&update.did, &update.signer_device_id)
+            .await?;
 
         // 3. Monotonic version match against the on-server roster.
-        if update.prior_version != did_doc.roster_version {
+        if update.prior_version != roster_version {
             return Err(VerifyError::StaleRosterVersion);
         }
 
         // 4. Signer must be in the PRIOR roster (the roster that's
         //    currently authoritative — what the resolver just returned).
-        let signer_entry = did_doc
-            .find_entry(&update.signer_device_id)
-            .ok_or(VerifyError::DeviceNotInRoster)?;
+        let signer_pubkey = signer_pubkey.ok_or(VerifyError::DeviceNotInRoster)?;
 
         // 5. ECDSA P-256 signature, low-s enforced (matches the
         //    SignedAssertion verifier's malleability defense).
-        let verifying_key = VerifyingKey::from_sec1_bytes(&signer_entry.pubkey)
-            .map_err(|_| VerifyError::SignatureInvalid)?;
-        let sig_bytes: [u8; 64] = update
-            .signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| VerifyError::SignatureInvalid)?;
-        let signature =
-            Signature::from_slice(&sig_bytes).map_err(|_| VerifyError::SignatureInvalid)?;
-        if signature.normalize_s().is_some() {
-            return Err(VerifyError::SignatureInvalid);
-        }
-        let canonical = update.canonical_bytes();
-        mata_ecdsa::verify_prehash(&verifying_key, &canonical, &signature)
-            .map_err(|_| VerifyError::SignatureInvalid)?;
+        let verifying_key = roster_key(&signer_pubkey)?;
+        verify_es256(&signer_pubkey, &verifying_key, &canonical, &update.signature)?;
 
         // 6. Freshness window. Done LAST so a slightly-stale signature
         //    can't burn server resources on the resolver round-trip —
@@ -351,6 +364,50 @@ pub struct VerifiedRosterUpdate {
     pub new_roster_version: u64,
 }
 
+/// A roster key's SEC1 bytes as a verifying key (prepared for
+/// `mata_ecdsa::verify_prehash_prepared`), or
+/// [`VerifyError::SignatureInvalid`] when they are not a point on the curve:
+/// `VerifyingKey::from_sec1_bytes`, remembered by the exact bytes.
+fn roster_key(sec1: &[u8]) -> Result<Arc<PreparedKey>, VerifyError> {
+    crate::keys::decode_sec1(sec1).ok_or(VerifyError::SignatureInvalid)
+}
+
+/// The ES256 check every roster signature goes through, in this order: the
+/// signature is 64 bytes, its scalars are valid, `s` is low (ECDSA
+/// signatures are malleable, so the high-s twin of a valid signature is
+/// refused), and it verifies over `prehash` under `key`, which the caller
+/// decoded from `sec1`. Every failure is [`VerifyError::SignatureInvalid`].
+///
+/// A signature that verified before for the exact same key bytes, hash and
+/// signature bytes is not verified again (see [`crate::verified`]); it is
+/// looked up only after the shape checks above passed, and recorded only
+/// after the full verification succeeded.
+fn verify_es256(
+    sec1: &[u8],
+    key: &PreparedKey,
+    prehash: &[u8; 32],
+    sig: &[u8],
+) -> Result<(), VerifyError> {
+    let sig_bytes: [u8; 64] = sig.try_into().map_err(|_| VerifyError::SignatureInvalid)?;
+    let signature =
+        Signature::from_slice(&sig_bytes).map_err(|_| VerifyError::SignatureInvalid)?;
+    // `normalize_s` returns Some(new) if the input is high-s, in which case
+    // we reject; None if already low.
+    if signature.normalize_s().is_some() {
+        return Err(VerifyError::SignatureInvalid);
+    }
+    let seen = crate::verified::entry(sec1, prehash, &sig_bytes);
+    if seen.as_ref().is_some_and(crate::verified::verified_before) {
+        return Ok(());
+    }
+    mata_ecdsa::verify_prehash_prepared(key, prehash, &signature)
+        .map_err(|_| VerifyError::SignatureInvalid)?;
+    if let Some(e) = seen {
+        crate::verified::remember(e);
+    }
+    Ok(())
+}
+
 // ── Genesis: the self-certifying bootstrap (did_document_v2.md §"Post-transition bootstrap") ──
 
 /// The DID a P-256 public key names: `did:mata:` + base58 of the 33-byte
@@ -358,12 +415,37 @@ pub struct VerifiedRosterUpdate {
 /// key; anything else is not a key. This is the one place the string ↔ key
 /// binding is computed, so a registry, a wallet and a verifier cannot disagree.
 pub fn did_from_pubkey_sec1(pubkey: &[u8]) -> Result<String, VerifyError> {
-    let vk = VerifyingKey::from_sec1_bytes(pubkey).map_err(|_| VerifyError::SignatureInvalid)?;
+    Ok(did_of_key(roster_key(pubkey)?.verifying_key()))
+}
+
+/// Room for the base58 of a 33-byte compressed point: bs58's own bound for
+/// 33 bytes (the most it can need is 46 digits).
+const DID_SUFFIX_ROOM: usize = 50;
+
+/// The DID a decoded key names, built in one allocation.
+fn did_of_key(vk: &VerifyingKey) -> String {
     let compressed = vk.to_encoded_point(true);
-    Ok(format!(
-        "did:mata:{}",
-        bs58::encode(compressed.as_bytes()).into_string()
-    ))
+    let mut did = String::with_capacity("did:mata:".len() + DID_SUFFIX_ROOM);
+    did.push_str("did:mata:");
+    // Infallible for 33 bytes; bs58's `into_string` unwraps the same call.
+    bs58::encode(compressed.as_bytes())
+        .onto(&mut did)
+        .expect("a compressed key fits its base58 bound");
+    did
+}
+
+/// `did_of_key(vk) == did`, without building the DID string: the base58 is
+/// written to the stack and compared with the text after `did:mata:`.
+fn key_names_did(vk: &VerifyingKey, did: &str) -> bool {
+    let compressed = vk.to_encoded_point(true);
+    let mut suffix = [0u8; DID_SUFFIX_ROOM];
+    match bs58::encode(compressed.as_bytes()).onto(&mut suffix[..]) {
+        Ok(n) => did
+            .strip_prefix("did:mata:")
+            .is_some_and(|rest| rest.as_bytes() == &suffix[..n]),
+        // Cannot happen for 33 bytes; answer the long way rather than guess.
+        Err(_) => did_of_key(vk) == did,
+    }
 }
 
 /// The inverse: the genesis public key a key-derived DID *is*, as 65-byte SEC1 uncompressed.
@@ -375,12 +457,27 @@ pub fn did_from_pubkey_sec1(pubkey: &[u8]) -> Result<String, VerifyError> {
 /// so rather than guess.
 pub fn pubkey_sec1_from_did(did: &str) -> Result<Vec<u8>, VerifyError> {
     let suffix = did.strip_prefix("did:mata:").ok_or(VerifyError::MalformedDid)?;
-    let bytes = bs58::decode(suffix).into_vec().map_err(|_| VerifyError::MalformedDid)?;
-    if bytes.len() != 33 {
+    // DIDs arrive in network messages, and base58 decoding costs the square
+    // of the text's length. 33 bytes are at most 46 base58 digits (leading
+    // '1's included), so a longer suffix can never name a key: it is refused
+    // before any decoding.
+    if suffix.len() > DID_SUFFIX_ROOM {
         return Err(VerifyError::MalformedDid);
     }
-    let vk = VerifyingKey::from_sec1_bytes(&bytes).map_err(|_| VerifyError::MalformedDid)?;
-    Ok(vk.to_encoded_point(false).as_bytes().to_vec())
+    // Decoded onto a fixed 33-byte buffer: text that decodes to more bytes
+    // stops with an error as soon as the buffer is full, and text that
+    // decodes to fewer is refused by the count, as the length check on a
+    // Vec refused both.
+    // Only the compressed SEC1 tags (0x02, 0x03): a DID is always that form
+    // (`did_from_pubkey_sec1`), and the compact point (0x05, x only) that
+    // `from_sec1_bytes` also accepts would be a second DID for the same key.
+    let mut bytes = [0u8; 33];
+    match bs58::decode(suffix).onto(&mut bytes[..]) {
+        Ok(33) if matches!(bytes[0], 0x02 | 0x03) => {}
+        _ => return Err(VerifyError::MalformedDid),
+    }
+    let vk = crate::keys::decode_sec1(&bytes[..]).ok_or(VerifyError::MalformedDid)?;
+    Ok(vk.verifying_key().to_encoded_point(false).as_bytes().to_vec())
 }
 
 /// Verify a **genesis** roster envelope — a [`RosterUpdate`] with `prior_version == 0`
@@ -400,6 +497,96 @@ pub fn verify_genesis(
 ) -> Result<VerifiedRosterUpdate, VerifyError> {
     // 1. Shape — the same envelope, at version 0 → 1.
     update.validate()?;
+    verify_genesis_over(update, update.canonical_bytes(), now_unix)
+}
+
+/// [`verify_genesis`] for a v2 envelope: a DID born with post-quantum keys.
+/// The genesis key signs the v2 canonical bytes, and the proof is a binding
+/// (the new pair and root both sign).
+pub fn verify_genesis_v2(
+    update: &RosterUpdateV2,
+    now_unix: u64,
+) -> Result<VerifiedRosterUpdate, VerifyError> {
+    update.validate()?;
+    let canonical = update.canonical_bytes();
+    let verified = verify_genesis_over(&update.update, canonical, now_unix)?;
+    verify_pq_roster_proof(update, &canonical, None)?;
+    Ok(verified)
+}
+
+/// The post-quantum proof rules of ADR 0017 §5, over a v2 envelope's
+/// canonical bytes, against the keys the registry holds now.
+///
+/// - `prior: None` (the binding): the new pair signs (possession) and the new
+///   root signs.
+/// - `prior: Some(keys)`: the held pair signs; if the envelope changes the
+///   keys, the held root signs too.
+/// - A rotation (`prior: Some(keys)` and the envelope changes them) also
+///   proves the new keys are held, as the binding does: the new pair signs
+///   (`new_pair_signature`) if the pair changes, the new root
+///   (`new_root_signature`) if the root changes. There is no unbind, so
+///   without this a rotation to a mistyped or foreign key, authorised by
+///   the held keys alone, would lock the DID's roster for good: only the
+///   new pair can sign the next update.
+///
+/// A signature offered where none is required is still checked (the new-key
+/// signatures against the envelope's keys). Every failure is
+/// [`VerifyError::SignatureInvalid`], as for the ES256 half.
+pub fn verify_pq_roster_proof(
+    update: &RosterUpdateV2,
+    canonical: &[u8; 32],
+    prior: Option<&PqKeys>,
+) -> Result<(), VerifyError> {
+    let proof = &update.pq_proof;
+    let new = &update.pq;
+    let (pair_key, root_key, root_required) = match prior {
+        None => (&new.pair_key, &new.root_key, true),
+        Some(held) => (&held.pair_key, &held.root_key, held != new),
+    };
+    // Every failure here is the same SignatureInvalid, so the order of the
+    // checks cannot change the answer: a required root signature that is
+    // absent decides it before the pair is verified (an ML-DSA-87 and a P-384
+    // verify, and for a key not seen before its decode and matrix expansion).
+    if root_required && proof.root_signature.is_none() {
+        return Err(VerifyError::SignatureInvalid);
+    }
+    if !mid_verify::pq::pair::verify(pair_key, PQ_ROSTER_PAIR_CONTEXT, canonical, &proof.pair_signature) {
+        return Err(VerifyError::SignatureInvalid);
+    }
+    let root_ok = |key: &[u8], sig: &[u8]| mid_verify::pq::root_sig::verify(key, PQ_ROSTER_ROOT_CONTEXT, canonical, sig);
+    let pair_ok = |key: &[u8], sig: &[u8]| mid_verify::pq::pair::verify(key, PQ_ROSTER_PAIR_CONTEXT, canonical, sig);
+    check_optional(root_key, proof.root_signature.as_deref(), root_required, &root_ok)?;
+    // At the binding the two signatures above are already the new keys'.
+    let (new_pair_required, new_root_required) = match prior {
+        None => (false, false),
+        Some(held) => (held.pair_key != new.pair_key, held.root_key != new.root_key),
+    };
+    check_optional(&new.pair_key, proof.new_pair_signature.as_deref(), new_pair_required, &pair_ok)?;
+    check_optional(&new.root_key, proof.new_root_signature.as_deref(), new_root_required, &root_ok)
+}
+
+/// One optional signature of a post-quantum proof: checked under `key` when
+/// offered, and a failure when it is required and missing.
+fn check_optional(
+    key: &[u8],
+    sig: Option<&[u8]>,
+    required: bool,
+    verify: impl Fn(&[u8], &[u8]) -> bool,
+) -> Result<(), VerifyError> {
+    match sig {
+        Some(sig) if verify(key, sig) => Ok(()),
+        Some(_) => Err(VerifyError::SignatureInvalid),
+        None if required => Err(VerifyError::SignatureInvalid),
+        None => Ok(()),
+    }
+}
+
+/// Checks 1b to 5 of [`verify_genesis`], with the signature over `canonical`.
+fn verify_genesis_over(
+    update: &RosterUpdate,
+    canonical: [u8; 32],
+    now_unix: u64,
+) -> Result<VerifiedRosterUpdate, VerifyError> {
     if update.prior_version != 0 || update.new_version != 1 {
         return Err(VerifyError::NonMonotonicVersion);
     }
@@ -415,24 +602,14 @@ pub fn verify_genesis(
         .ok_or(VerifyError::DeviceNotInRoster)?;
 
     // 3. …and its key IS the DID. A key-derived DID is the whole authorization.
-    if did_from_pubkey_sec1(&signer.pubkey)? != update.did {
+    //    The key is decoded once, for this and for the signature.
+    let verifying_key = roster_key(&signer.pubkey)?;
+    if !key_names_did(verifying_key.verifying_key(), &update.did) {
         return Err(VerifyError::SignatureInvalid);
     }
 
     // 4. Signature: low-s only, prehash over the canonical bytes.
-    let verifying_key =
-        VerifyingKey::from_sec1_bytes(&signer.pubkey).map_err(|_| VerifyError::SignatureInvalid)?;
-    let sig_bytes: [u8; 64] = update
-        .signature
-        .as_slice()
-        .try_into()
-        .map_err(|_| VerifyError::SignatureInvalid)?;
-    let signature = Signature::from_slice(&sig_bytes).map_err(|_| VerifyError::SignatureInvalid)?;
-    if signature.normalize_s().is_some() {
-        return Err(VerifyError::SignatureInvalid);
-    }
-    mata_ecdsa::verify_prehash(&verifying_key, &update.canonical_bytes(), &signature)
-        .map_err(|_| VerifyError::SignatureInvalid)?;
+    verify_es256(&signer.pubkey, &verifying_key, &canonical, &update.signature)?;
 
     // 5. Freshness — the same 300 s window a roster update gets.
     if now_unix.abs_diff(update.signed_at) > ROSTER_SIGNED_AT_TOLERANCE_SECS {
@@ -501,6 +678,19 @@ mod genesis_tests {
         let compressed = vk.to_encoded_point(true);
         assert_eq!(did_from_pubkey_sec1(compressed.as_bytes()).unwrap(), did);
         assert!(did_from_pubkey_sec1(&[4u8; 10]).is_err(), "not a key");
+    }
+
+    #[test]
+    fn a_compact_sec1_did_is_not_a_second_name_for_the_same_key() {
+        let (_, pubkey) = device();
+        let did = did_from_pubkey_sec1(&pubkey).unwrap();
+        assert_eq!(pubkey_sec1_from_did(&did).unwrap(), pubkey);
+        let vk = VerifyingKey::from_sec1_bytes(&pubkey).unwrap();
+        let mut compact: [u8; 33] = vk.to_encoded_point(true).as_bytes().try_into().unwrap();
+        compact[0] = 0x05;
+        assert!(VerifyingKey::from_sec1_bytes(&compact).is_ok(), "p256 takes the compact form, so the tag check is what refuses it");
+        let alias = format!("did:mata:{}", bs58::encode(compact).into_string());
+        assert_eq!(pubkey_sec1_from_did(&alias), Err(VerifyError::MalformedDid));
     }
 
     #[test]
@@ -605,5 +795,240 @@ mod genesis_tests {
             ),
             "a legacy uuid DID carries no key"
         );
+    }
+
+    /// `pubkey_sec1_from_did` as it was: decode the whole suffix to a Vec,
+    /// then check the length. The oracle for the bounded decode.
+    fn old_pubkey_from_did(did: &str) -> Result<Vec<u8>, VerifyError> {
+        let suffix = did.strip_prefix("did:mata:").ok_or(VerifyError::MalformedDid)?;
+        let bytes = bs58::decode(suffix).into_vec().map_err(|_| VerifyError::MalformedDid)?;
+        if bytes.len() != 33 {
+            return Err(VerifyError::MalformedDid);
+        }
+        let vk = VerifyingKey::from_sec1_bytes(&bytes).map_err(|_| VerifyError::MalformedDid)?;
+        Ok(vk.to_encoded_point(false).as_bytes().to_vec())
+    }
+
+    /// A DID from the network with a huge suffix is refused at once. Before,
+    /// the whole suffix was base58-decoded first (time that grows with the
+    /// square of its length: 100,000 characters took seconds), and only
+    /// then refused for not being 33 bytes.
+    #[test]
+    fn an_overlong_did_is_refused_without_decoding_it() {
+        for c in ["z", "1", "2"] {
+            let did = format!("did:mata:{}", c.repeat(100_000));
+            let started = std::time::Instant::now();
+            assert!(matches!(pubkey_sec1_from_did(&did), Err(VerifyError::MalformedDid)));
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "{c}: took {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    /// The bounded decode answers exactly as the Vec decode did: real DIDs,
+    /// every length around the 46-digit bound, leading '1's (zero bytes),
+    /// digits that overflow 33 bytes, characters outside base58, a uuid DID.
+    #[test]
+    fn the_bounded_decode_matches_the_vec_decode() {
+        let mut dids: Vec<String> = Vec::new();
+        for seed in 1u8..=40 {
+            let sk = SigningKey::from_slice(&[seed; 32]).unwrap();
+            let full = sk.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+            let did = did_from_pubkey_sec1(&full).unwrap();
+            let suffix = did.strip_prefix("did:mata:").unwrap().to_string();
+            dids.push(format!("did:mata:1{suffix}"));
+            dids.push(format!("did:mata:{suffix}1"));
+            dids.push(format!("did:mata:{}", &suffix[1..]));
+            dids.push(did);
+        }
+        for len in 0usize..=60 {
+            for c in ['1', '2', 'z', 'Z', '0', 'l', '-'] {
+                dids.push(format!("did:mata:{}", c.to_string().repeat(len)));
+            }
+        }
+        for bytes in [vec![0u8; 33], vec![0xffu8; 33], vec![0xffu8; 34], vec![2u8; 32], {
+            let mut v = vec![0u8; 33];
+            v[0] = 2;
+            v[32] = 1;
+            v
+        }] {
+            dids.push(format!("did:mata:{}", bs58::encode(&bytes).into_string()));
+        }
+        dids.push("did:mata:63c58bf2-ddfe-426c-9476-2f1625bc3f12".into());
+        dids.push("did:mata:".into());
+        dids.push("not-a-did".into());
+        for did in &dids {
+            assert_eq!(pubkey_sec1_from_did(did), old_pubkey_from_did(did), "{did}");
+        }
+        // The real DIDs really decode (the comparison above is not all errors).
+        assert!(dids.iter().filter(|d| pubkey_sec1_from_did(d).is_ok()).count() >= 40);
+    }
+
+    /// The DID as it was built: `format!` around `into_string`.
+    fn old_did(pubkey: &[u8]) -> Result<String, VerifyError> {
+        let vk = VerifyingKey::from_sec1_bytes(pubkey).map_err(|_| VerifyError::SignatureInvalid)?;
+        let compressed = vk.to_encoded_point(true);
+        Ok(format!("did:mata:{}", bs58::encode(compressed.as_bytes()).into_string()))
+    }
+
+    /// One decode and a stack comparison give the same DID and the same
+    /// verdict as building the string and comparing it.
+    #[test]
+    fn the_did_check_without_a_string_matches_the_string_compare() {
+        for seed in 1u8..=40 {
+            let sk = SigningKey::from_slice(&[seed; 32]).unwrap();
+            let vk = *sk.verifying_key();
+            let full = vk.to_encoded_point(false).as_bytes().to_vec();
+            let short = vk.to_encoded_point(true).as_bytes().to_vec();
+            let did = old_did(&full).unwrap();
+            assert_eq!(did_from_pubkey_sec1(&full).unwrap(), did);
+            assert_eq!(did_from_pubkey_sec1(&short).unwrap(), did);
+            let other = old_did(
+                SigningKey::from_slice(&[seed + 100; 32])
+                    .unwrap()
+                    .verifying_key()
+                    .to_encoded_point(true)
+                    .as_bytes(),
+            )
+            .unwrap();
+            let suffix = did.strip_prefix("did:mata:").unwrap().to_string();
+            let candidates = [
+                did.clone(),
+                other,
+                suffix.clone(),
+                format!("did:mata:{}", &suffix[..suffix.len() - 1]),
+                format!("{did}1"),
+                format!("DID:MATA:{suffix}"),
+                format!(" {did}"),
+                "did:mata:".to_string(),
+                String::new(),
+            ];
+            for candidate in &candidates {
+                assert_eq!(
+                    key_names_did(&vk, candidate),
+                    old_did(&full).unwrap() == *candidate,
+                    "{candidate}"
+                );
+            }
+        }
+        assert!(did_from_pubkey_sec1(&[4u8; 65]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod es256_tests {
+    use super::*;
+    use p256::ecdsa::signature::hazmat::PrehashSigner;
+    use p256::ecdsa::SigningKey;
+
+    fn key(seed: u8) -> (SigningKey, Vec<u8>) {
+        let sk = SigningKey::from_slice(&[seed; 32]).unwrap();
+        let sec1 = sk.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+        (sk, sec1)
+    }
+
+    fn low_s(sk: &SigningKey, prehash: &[u8; 32]) -> Vec<u8> {
+        let sig: Signature = sk.sign_prehash(prehash).unwrap();
+        sig.normalize_s().unwrap_or(sig).to_bytes().to_vec()
+    }
+
+    /// The checks without the remembered set: what `verify_es256` was before.
+    fn plain(sec1: &[u8], prehash: &[u8; 32], sig: &[u8]) -> Result<(), VerifyError> {
+        let vk = VerifyingKey::from_sec1_bytes(sec1).map_err(|_| VerifyError::SignatureInvalid)?;
+        let sig_bytes: [u8; 64] = sig.try_into().map_err(|_| VerifyError::SignatureInvalid)?;
+        let signature =
+            Signature::from_slice(&sig_bytes).map_err(|_| VerifyError::SignatureInvalid)?;
+        if signature.normalize_s().is_some() {
+            return Err(VerifyError::SignatureInvalid);
+        }
+        mata_ecdsa::verify_prehash(&vk, prehash, &signature)
+            .map_err(|_| VerifyError::SignatureInvalid)
+    }
+
+    fn remembered(sec1: &[u8], prehash: &[u8; 32], sig: &[u8]) -> Result<(), VerifyError> {
+        let vk = roster_key(sec1)?;
+        verify_es256(sec1, &vk, prehash, sig)
+    }
+
+    /// Remembering a signature never changes a verdict: on a first sight, on
+    /// a repeat, and for every near miss of a remembered signature (another
+    /// hash, another key, the same key compressed, a flipped bit, the high-s
+    /// twin, a truncated signature).
+    #[test]
+    fn remembered_verdicts_equal_full_verification() {
+        for seed in 1u8..=8 {
+            let (sk, sec1) = key(seed);
+            let (_, other) = key(seed + 100);
+            let compressed = VerifyingKey::from_sec1_bytes(&sec1)
+                .unwrap()
+                .to_encoded_point(true)
+                .as_bytes()
+                .to_vec();
+            let prehash = [seed.wrapping_mul(31); 32];
+            let mut other_hash = prehash;
+            other_hash[31] ^= 1;
+            let sig = low_s(&sk, &prehash);
+            let mut flipped = sig.clone();
+            flipped[40] ^= 1;
+            let parsed = Signature::from_slice(&sig).unwrap();
+            let high = Signature::from_scalars(parsed.r().to_bytes(), (-*parsed.s()).to_bytes())
+                .unwrap()
+                .to_bytes()
+                .to_vec();
+            let cases: Vec<(&[u8], [u8; 32], Vec<u8>)> = vec![
+                (sec1.as_slice(), prehash, sig.clone()),
+                (sec1.as_slice(), other_hash, sig.clone()),
+                (other.as_slice(), prehash, sig.clone()),
+                (compressed.as_slice(), prehash, sig.clone()),
+                (sec1.as_slice(), prehash, flipped),
+                (sec1.as_slice(), prehash, high),
+                (sec1.as_slice(), prehash, sig[..63].to_vec()),
+                (sec1.as_slice(), prehash, vec![0u8; 64]),
+            ];
+            for round in 0..3 {
+                for (i, (k, h, s)) in cases.iter().enumerate() {
+                    assert_eq!(
+                        remembered(k, h, s),
+                        plain(k, h, s),
+                        "seed {seed}, round {round}, case {i}"
+                    );
+                }
+            }
+            assert!(remembered(&sec1, &prehash, &sig).is_ok());
+        }
+    }
+
+    /// A replayed roster envelope is still refused for everything outside
+    /// the signature: a remembered signature does not lift the freshness
+    /// window.
+    #[test]
+    fn a_remembered_genesis_signature_still_meets_the_freshness_window() {
+        let (sk, pubkey) = key(77);
+        let did = did_from_pubkey_sec1(&pubkey).unwrap();
+        let mut u = RosterUpdate {
+            envelope_version: RosterUpdate::CURRENT_VERSION,
+            envelope_type: RosterUpdate::TYPE.to_string(),
+            did,
+            prior_version: 0,
+            new_version: 1,
+            new_roster: vec![kms_types::RosterEntry {
+                device_id: "dev-1".into(),
+                pubkey: pubkey.clone(),
+                added_at: 1_788_470_400,
+                label: "laptop".into(),
+            }],
+            signed_at: 1_788_470_400,
+            signer_device_id: "dev-1".into(),
+            signature: Vec::new(),
+        };
+        u.signature = low_s(&sk, &u.canonical_bytes());
+        assert!(verify_genesis(&u, 1_788_470_400).is_ok());
+        assert!(verify_genesis(&u, 1_788_470_400).is_ok());
+        assert!(matches!(
+            verify_genesis(&u, 1_788_470_400 + ROSTER_SIGNED_AT_TOLERANCE_SECS + 1),
+            Err(VerifyError::RosterTimestampOutOfRange)
+        ));
     }
 }

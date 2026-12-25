@@ -26,7 +26,7 @@ sha2 = "0.10"
 ecdsa = { version = "0.16", default-features = false, features = ["signing"] }
 # Verification through a precomputed generator table (verify-only: every input
 # is public). Accepts and rejects exactly what p256's verify does.
-mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.0" }
+mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.1" }
 # M2: RFC 8785 JSON Canonicalization Scheme — needed so DID documents hash
 # identically regardless of key ordering before being signed.
 serde_jcs = "0.1"

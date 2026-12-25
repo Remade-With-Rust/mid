@@ -7,6 +7,7 @@
 
 use async_trait::async_trait;
 use kms_types::{DidDocumentV2, NonceEnvelope, VerifyError};
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use tokio::sync::Mutex;
 
@@ -73,21 +74,27 @@ impl NonceStore for InMemoryNonceStore {
             .try_into()
             .map_err(|_| VerifyError::MalformedNonce)?;
         let mut guard = self.inner.lock().await;
-        if guard.map.contains_key(&key) {
+        let held = &mut *guard;
+        // One hash lookup: the slot found is the slot filled.
+        match held.map.entry(key) {
             // 32 random bytes colliding is vanishingly unlikely outside of
             // bugged RNGs. Surface as a storage error rather than silently
             // overwriting.
-            return Err(VerifyError::StorageError(
-                "nonce collision".to_string(),
-            ));
+            Entry::Occupied(_) => {
+                return Err(VerifyError::StorageError(
+                    "nonce collision".to_string(),
+                ));
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(envelope.clone());
+            }
         }
-        guard.map.insert(key, envelope.clone());
-        if guard.map.len() >= guard.sweep_at {
+        if held.map.len() >= held.sweep_at {
             // `issued_at` is the issuing verifier's clock: everything that
             // expired before this nonce was minted can never be consumed.
             let now = envelope.issued_at;
-            guard.map.retain(|_, e| e.expires_at >= now);
-            guard.sweep_at = (guard.map.len() * 2).max(SWEEP_FLOOR);
+            held.map.retain(|_, e| e.expires_at >= now);
+            held.sweep_at = (held.map.len() * 2).max(SWEEP_FLOOR);
         }
         Ok(())
     }
@@ -108,6 +115,38 @@ impl NonceStore for InMemoryNonceStore {
             return Err(VerifyError::NonceExpired);
         }
         Ok(envelope)
+    }
+
+    /// One lock and one lookup: the nonce is taken only if the presented
+    /// envelope is the one it was issued as. The errors come in the order
+    /// `consume` then the comparison gave them.
+    async fn consume_issued(
+        &self,
+        presented: &NonceEnvelope,
+        now_secs: u64,
+    ) -> Result<(), VerifyError> {
+        let key: [u8; 32] = presented
+            .nonce
+            .as_slice()
+            .try_into()
+            .map_err(|_| VerifyError::MalformedNonce)?;
+        let mut guard = self.inner.lock().await;
+        let Entry::Occupied(slot) = guard.map.entry(key) else {
+            return Err(VerifyError::NonceNotFound);
+        };
+        // Expired: taken and refused, as `consume` does. It could never be
+        // used again anyway.
+        if slot.get().expires_at < now_secs {
+            slot.remove();
+            return Err(VerifyError::NonceExpired);
+        }
+        // Not the envelope this nonce was issued as: refused, and the nonce
+        // stays for the person it was issued to.
+        if slot.get() != presented {
+            return Err(VerifyError::MalformedEnvelope);
+        }
+        slot.remove();
+        Ok(())
     }
 }
 
@@ -149,6 +188,86 @@ impl DidResolver for InMemoryDidResolver {
             .get(did)
             .cloned()
             .ok_or(VerifyError::DidNotFound)
+    }
+
+    /// One lookup and one key copy, instead of cloning the whole document
+    /// (its DID, every entry's device id, key and label) to read two fields.
+    async fn resolve_signer(
+        &self,
+        did: &str,
+        device_id: &str,
+    ) -> Result<(u64, Option<Vec<u8>>), VerifyError> {
+        let guard = self.inner.lock().await;
+        let doc = guard.get(did).ok_or(VerifyError::DidNotFound)?;
+        Ok((doc.roster_version, doc.find_entry(device_id).map(|e| e.pubkey.clone())))
+    }
+}
+
+#[cfg(test)]
+mod resolve_signer_tests {
+    use super::*;
+    use kms_types::RosterEntry;
+
+    /// A resolver that has only `resolve`, so it answers `resolve_signer`
+    /// with the trait's default: the oracle for the in-memory override.
+    struct OnlyResolve(InMemoryDidResolver);
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    impl DidResolver for OnlyResolve {
+        async fn resolve(&self, did: &str) -> Result<DidDocumentV2, VerifyError> {
+            self.0.resolve(did).await
+        }
+    }
+
+    fn doc(did: &str, version: u64, devices: &[(&str, u8)]) -> DidDocumentV2 {
+        DidDocumentV2 {
+            did: did.to_string(),
+            roster_version: version,
+            roster: devices
+                .iter()
+                .map(|(id, fill)| RosterEntry {
+                    device_id: id.to_string(),
+                    pubkey: vec![*fill; 65],
+                    added_at: 1,
+                    label: format!("label {id}"),
+                })
+                .collect(),
+            updated_at: 2,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_override_answers_exactly_as_the_default() {
+        let fast = InMemoryDidResolver::new();
+        let slow = OnlyResolve(InMemoryDidResolver::new());
+        // Two entries share a device id: the first one wins in both.
+        let docs = [
+            doc("did:mata:a", 3, &[("dev-1", 1), ("dev-2", 2)]),
+            doc("did:mata:b", 9, &[("dev-1", 5), ("dev-1", 6), ("dev-3", 7)]),
+            doc("did:mata:c", 0, &[]),
+        ];
+        for d in docs {
+            fast.upsert(d.clone()).await;
+            slow.0.upsert(d).await;
+        }
+        for did in ["did:mata:a", "did:mata:b", "did:mata:c", "did:mata:missing", ""] {
+            for device in ["dev-1", "dev-2", "dev-3", "dev-x", ""] {
+                assert_eq!(
+                    fast.resolve_signer(did, device).await,
+                    slow.resolve_signer(did, device).await,
+                    "{did} / {device}"
+                );
+            }
+        }
+        assert_eq!(
+            fast.resolve_signer("did:mata:b", "dev-1").await,
+            Ok((9, Some(vec![5u8; 65])))
+        );
+        assert_eq!(
+            fast.resolve_signer("did:mata:missing", "dev-1").await,
+            Err(VerifyError::DidNotFound)
+        );
     }
 }
 
@@ -198,5 +317,98 @@ mod sweep_tests {
             store.put(&env(n, 7)).await.unwrap();
         }
         assert_eq!(store.len().await, 5_000);
+    }
+
+    /// A store with only `put` and `consume`, so `consume_issued` is the
+    /// trait's default (consume, then compare): the oracle for the errors of
+    /// the in-memory override.
+    struct OnlyConsume(InMemoryNonceStore);
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    impl NonceStore for OnlyConsume {
+        async fn put(&self, envelope: &NonceEnvelope) -> Result<(), VerifyError> {
+            self.0.put(envelope).await
+        }
+        async fn consume(&self, nonce_bytes: &[u8; 32], now_secs: u64) -> Result<NonceEnvelope, VerifyError> {
+            self.0.consume(nonce_bytes, now_secs).await
+        }
+    }
+
+    /// The override gives the default's error for every case (match, not
+    /// found, expired, altered, expired and altered, a short nonce), and
+    /// differs only in what it leaves behind: an altered envelope leaves the
+    /// nonce in place, where the default took it.
+    #[tokio::test]
+    async fn consume_issued_answers_as_the_default_and_keeps_a_nonce_it_refused() {
+        let issued = env(1, 100);
+        let mut altered = issued.clone();
+        altered.did = "did:mata:y".into();
+        let mut short = issued.clone();
+        short.nonce.truncate(31);
+        let missing = env(2, 100);
+        let cases: [(&NonceEnvelope, u64, Result<(), VerifyError>, bool); 6] = [
+            (&issued, 110, Ok(()), false),
+            (&missing, 110, Err(VerifyError::NonceNotFound), true),
+            (&issued, 131, Err(VerifyError::NonceExpired), false),
+            (&altered, 110, Err(VerifyError::MalformedEnvelope), true),
+            (&altered, 131, Err(VerifyError::NonceExpired), false),
+            (&short, 110, Err(VerifyError::MalformedNonce), true),
+        ];
+        for (i, (presented, now, want, kept)) in cases.into_iter().enumerate() {
+            let fast = InMemoryNonceStore::new();
+            let slow = OnlyConsume(InMemoryNonceStore::new());
+            fast.put(&issued).await.unwrap();
+            slow.put(&issued).await.unwrap();
+            let got = fast.consume_issued(presented, now).await;
+            assert_eq!(got, slow.consume_issued(presented, now).await, "case {i}");
+            assert_eq!(got, want, "case {i}");
+            assert_eq!(fast.len().await, usize::from(kept), "case {i}: nonce kept");
+        }
+    }
+
+    /// `put` as it was: `contains_key`, then `insert`, then the sweep.
+    fn old_put(held: &mut Held, envelope: &NonceEnvelope) -> Result<(), VerifyError> {
+        let key: [u8; 32] = envelope
+            .nonce
+            .as_slice()
+            .try_into()
+            .map_err(|_| VerifyError::MalformedNonce)?;
+        if held.map.contains_key(&key) {
+            return Err(VerifyError::StorageError(
+                "nonce collision".to_string(),
+            ));
+        }
+        held.map.insert(key, envelope.clone());
+        if held.map.len() >= held.sweep_at {
+            let now = envelope.issued_at;
+            held.map.retain(|_, e| e.expires_at >= now);
+            held.sweep_at = (held.map.len() * 2).max(SWEEP_FLOOR);
+        }
+        Ok(())
+    }
+
+    /// The one-lookup `put` gives the same answers, keeps the same nonces
+    /// (a collision never overwrites the first envelope) and sweeps at the
+    /// same moments as the old one, over repeats, bad lengths and sweeps.
+    #[tokio::test]
+    async fn the_single_lookup_put_matches_the_old_put() {
+        let store = InMemoryNonceStore::new();
+        let mut old = Held::default();
+        for step in 0..6_000u64 {
+            let mut e = env(step % 2_500, 100 + step / 40);
+            if step % 7 == 0 {
+                e.audience = format!("aud {step}");
+            }
+            if step % 997 == 0 {
+                e.nonce.truncate(31);
+            } else if step % 991 == 0 {
+                e.nonce.push(0);
+            }
+            assert_eq!(store.put(&e).await, old_put(&mut old, &e), "step {step}");
+            let held = store.inner.lock().await;
+            assert_eq!(held.map, old.map, "step {step}");
+            assert_eq!(held.sweep_at, old.sweep_at, "step {step}");
+        }
     }
 }

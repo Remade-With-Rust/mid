@@ -59,12 +59,30 @@ impl MidRpConfig {
 pub struct MidRp {
     config: MidRpConfig,
     auth: Authenticator,
+    proof_source: Option<Arc<dyn crate::PqProofSource>>,
 }
 
 impl MidRp {
     /// Bundle a config and an authenticator into route state.
     pub fn new(config: MidRpConfig, auth: Authenticator) -> Self {
-        Self { config, auth }
+        Self { config, auth, proof_source: None }
+    }
+
+    /// Where this RP fetches published roster proofs (ADR 0017): the wallet
+    /// sends only the token proof, and the route completes it from here.
+    pub fn with_proof_source(mut self, source: Arc<dyn crate::PqProofSource>) -> Self {
+        self.proof_source = Some(source);
+        self
+    }
+
+    /// The token-only side-car completed with the roster proofs this RP lacks
+    /// ([`crate::complete_pq_proofs`]).
+    pub async fn complete_proofs(
+        &self,
+        jwt: &str,
+        sent: Option<mid_verify::PqRosterProofs>,
+    ) -> Result<Option<mid_verify::PqRosterProofs>, RpError> {
+        crate::complete_pq_proofs(self.proof_source.as_deref(), self.auth.anchors(), jwt, sent).await
     }
 
     /// Issue a single-use nonce (wall-clock boundary).
@@ -75,8 +93,20 @@ impl MidRp {
     /// The full sign-in flow for one token: peek nonce → verify → consume
     /// nonce → anchor/rollback check (wall-clock boundary).
     pub fn verify_jwt(&self, jwt: &str) -> Result<RpSession, RpError> {
-        self.auth.authenticate_with_embedded_nonce(
+        self.verify_jwt_pq(jwt, None)
+    }
+
+    /// [`Self::verify_jwt`] with the roster v2 proofs (ADR 0017) the wallet
+    /// sent beside the token, if any. A DID this RP recorded as bound must
+    /// send them.
+    pub fn verify_jwt_pq(
+        &self,
+        jwt: &str,
+        proofs: Option<&mid_verify::PqRosterProofs>,
+    ) -> Result<RpSession, RpError> {
+        self.auth.authenticate_with_embedded_nonce_pq(
             jwt,
+            proofs,
             &self.config.rp_origin,
             now_unix(),
             self.config.max_iat_skew_secs,
@@ -132,6 +162,12 @@ struct NonceResponse {
 #[derive(Deserialize)]
 struct VerifyRequest {
     jwt: String,
+    /// Roster v2 proofs (ADR 0017), sent by wallets that hold them. Always in
+    /// this body, never in a header: a binding proof is about 50 KB.
+    /// The wallet names it `pq` (`SignInResult::Ok.pq`); a page may forward
+    /// it under either name.
+    #[serde(default, alias = "pq")]
+    pq_proofs: Option<mid_verify::PqRosterProofs>,
 }
 
 #[derive(Serialize)]
@@ -157,7 +193,11 @@ async fn verify_handler(
     State(state): State<RouterState>,
     Json(body): Json<VerifyRequest>,
 ) -> Response {
-    match state.rp.verify_jwt(&body.jwt) {
+    let proofs = match state.rp.complete_proofs(&body.jwt, body.pq_proofs).await {
+        Ok(p) => p,
+        Err(err) => return error_response(&err),
+    };
+    match state.rp.verify_jwt_pq(&body.jwt, proofs.as_ref()) {
         Ok(session) => {
             if let Some(hook) = &state.on_verified {
                 if let Some(response) = hook(&session) {
@@ -181,7 +221,7 @@ async fn verify_handler(
 fn error_response(err: &RpError) -> Response {
     let status = match err {
         RpError::MalformedToken => StatusCode::BAD_REQUEST,
-        RpError::NonceCapacity { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        RpError::NonceCapacity { .. } | RpError::AnchorCapacity { .. } => StatusCode::SERVICE_UNAVAILABLE,
         RpError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::UNAUTHORIZED,
     };

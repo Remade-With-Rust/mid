@@ -7,19 +7,32 @@
 
 #[path = "ir_common/mod.rs"]
 mod common;
+#[path = "ir_common/cg.rs"]
+mod cg;
 
 use common::{identity, Fnv, NOW, RP};
 use mid_signin::Authenticator;
 
 fn main() {
+    if std::env::var_os("IR_GEN").is_some() {
+        return;
+    }
     let ids: Vec<common::Identity> =
         (0..8).map(|i| identity(&format!("s{i}"), 1 + i % 3)).collect();
     let signers: Vec<_> = ids.iter().map(|id| id.signer()).collect();
+    let line = ir_measured(&ids, &signers);
+    println!("{line}");
+}
+
+/// The measured region: nonce, mint, authenticate, for every sign-in.
+#[inline(never)]
+fn ir_measured(ids: &[common::Identity], signers: &[kms_client::InMemoryDeviceSigner]) -> String {
+    cg::on();
     let auth = Authenticator::in_memory();
     let (mut ok, mut rejected, mut token_bytes) = (0u64, 0u64, 0u64);
     let mut fnv = Fnv::new();
     for round in 0..6u64 {
-        for (id, signer) in ids.iter().zip(&signers) {
+        for (id, signer) in ids.iter().zip(signers) {
             let now = NOW + round;
             let nonce = auth.issue_nonce(now).expect("nonce");
             let jwt = id.mint(signer, &nonce, now);
@@ -42,8 +55,6 @@ fn main() {
             }
         }
     }
-    println!(
-        "msignin ok {ok} rejected {rejected} token_bytes {token_bytes} fnv {:016x}",
-        fnv.0
-    );
+    cg::off();
+    format!("ANCHOR msignin ok {ok} rejected {rejected} token_bytes {token_bytes} fnv {:016x}", fnv.0)
 }

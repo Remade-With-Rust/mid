@@ -217,6 +217,58 @@ fn nonce_capacity_enforced_and_sweep_recovers() {
     store.issue(1_100).expect("sweep frees capacity");
 }
 
+/// How long `calls` refused `issue` calls take on a store that is full of
+/// live nonces.
+fn time_refusals(store: &dyn NonceStore, now: u64, calls: u32) -> std::time::Duration {
+    let start = std::time::Instant::now();
+    for _ in 0..calls {
+        assert!(matches!(store.issue(now), Err(RpError::NonceCapacity { .. })));
+    }
+    start.elapsed()
+}
+
+/// Whether a refusal on the `big` full store costs about what it costs on
+/// the `small` one (within 10x), as it must when a refusal looks only at
+/// expired nonces. A refusal that walks every live nonce costs thousands of
+/// times more on `big`. Best of several rounds on each, so one moment of a
+/// busy machine does not decide it.
+fn refusals_do_not_grow_with_the_live_set(small: &dyn NonceStore, big: &dyn NonceStore, now: u64, calls: u32) -> bool {
+    let small_best = (0..5).map(|_| time_refusals(small, now, calls)).min().unwrap();
+    (0..3).any(|_| time_refusals(big, now, calls) < small_best * 10)
+}
+
+/// A nonce flood that fills the store must not make every later refusal
+/// walk the whole live set (100,000 nonces by default) while holding the
+/// lock `consume` needs. Before the fix each refused `issue` ran a `retain`
+/// over every live nonce, so on the 50,000-nonce store a refusal cost
+/// thousands of times what it costs on the 16-nonce one and this failed.
+#[test]
+fn a_flooded_nonce_store_refuses_without_walking_every_live_nonce() {
+    fn full(n: usize) -> InMemoryNonceStore {
+        let store = InMemoryNonceStore::with_limits(600, n);
+        for _ in 0..n {
+            store.issue(1_000).unwrap();
+        }
+        store
+    }
+    let small = full(16);
+    let big = full(50_000);
+    assert!(
+        refusals_do_not_grow_with_the_live_set(&small, &big, 1_010, 2_000),
+        "a refused issue on a full store costs time in proportion to its live nonces"
+    );
+    // Real users keep their nonces through the flood, and expiry still
+    // frees the store: same TTL, same capacity.
+    let nonce = InMemoryNonceStore::with_limits(600, 1);
+    let mine = nonce.issue(1_000).unwrap();
+    assert!(nonce.issue(1_010).is_err());
+    assert!(nonce.consume(&mine, 1_010).unwrap());
+    let later = nonce.issue(1_011).unwrap();
+    assert!(nonce.issue(1_610).is_err(), "1_011 + 600 is still live at 1_610");
+    nonce.issue(1_611).expect("expired at 1_611, swept, issued");
+    assert!(!nonce.consume(&later, 1_611).unwrap());
+}
+
 // ─── Anchor store invariants (unit level) ───────────────────────────────────
 
 /// A presented roster: genesis `[genesis; 32]` at v1, then one entry per
@@ -228,6 +280,7 @@ fn roster(genesis: u8, chain: &[(u64, u8)]) -> crate::PresentedRoster {
         genesis_roster_hash: [genesis; 32],
         current_version: roster_hashes.last().unwrap().0,
         roster_hashes,
+        pq: None,
     }
 }
 
@@ -269,6 +322,190 @@ fn a_branched_history_is_a_fork() {
         .check_and_update("did:mata:x", &roster(1, &[(2, 2), (3, 3), (5, 5)]))
         .unwrap_err();
     assert!(matches!(err, RpError::Fork { version: 4, .. }), "{err:?}");
+}
+
+/// DIDs are free to make, so the in-memory store must not anchor new ones
+/// for ever. Before the fix it had no ceiling: the third DID here was
+/// anchored like the first two, and a script signing in as a fresh DID each
+/// time grew the map until the process ran out of memory. A full store
+/// refuses new DIDs and forgets nothing: the DIDs it holds keep signing in
+/// and keep their rollback, genesis and fork checks.
+#[test]
+fn a_full_anchor_store_refuses_new_dids_and_keeps_every_anchor() {
+    let anchors = InMemoryAnchorStore::with_max_dids(2);
+    anchors.check_and_update("did:mata:a", &roster(1, &[(2, 2)])).unwrap();
+    anchors.check_and_update("did:mata:b", &roster(2, &[])).unwrap();
+    for _ in 0..2 {
+        let err = anchors.check_and_update("did:mata:c", &roster(3, &[])).unwrap_err();
+        assert!(matches!(err, RpError::AnchorCapacity { max_dids: 2 }), "{err:?}");
+        assert_eq!(err.code(), "anchor_capacity");
+    }
+    assert_eq!(anchors.pq_anchor("did:mata:c").unwrap(), crate::PqAnchor::default());
+
+    anchors.check_and_update("did:mata:a", &roster(1, &[(2, 2), (3, 3)])).unwrap();
+    anchors.check_and_update("did:mata:b", &roster(2, &[])).unwrap();
+    let err = anchors.check_and_update("did:mata:a", &roster(1, &[(2, 2)])).unwrap_err();
+    assert!(matches!(err, RpError::Rollback { presented: 2, last_seen: 3, .. }), "{err:?}");
+    let err = anchors.check_and_update("did:mata:a", &roster(1, &[(2, 2), (3, 33)])).unwrap_err();
+    assert!(matches!(err, RpError::Fork { version: 3, .. }), "{err:?}");
+    let err = anchors.check_and_update("did:mata:b", &roster(9, &[])).unwrap_err();
+    assert!(matches!(err, RpError::GenesisMismatch { .. }), "{err:?}");
+
+    // The default ceiling is far above any real relying party.
+    let anchors = InMemoryAnchorStore::new();
+    for i in 0..1_000 {
+        anchors.check_and_update(&format!("did:mata:{i}"), &roster(1, &[])).unwrap();
+    }
+}
+
+// ─── The post-quantum ratchet (ADR 0017 §4), unit level ─────────────────────
+
+fn bound(mut r: crate::PresentedRoster, binding_version: u64) -> crate::PresentedRoster {
+    r.pq = Some(crate::PqBound { binding_version, head_version: r.current_version });
+    r
+}
+
+/// Every store that records bindings must behave the same; run both.
+fn stores() -> Vec<(&'static str, Box<dyn AnchorStore>)> {
+    #[allow(unused_mut)]
+    let mut v: Vec<(&'static str, Box<dyn AnchorStore>)> = vec![("memory", Box::new(InMemoryAnchorStore::new()))];
+    #[cfg(feature = "redb-store")]
+    {
+        let dir = std::env::temp_dir().join(format!("mid-signin-pq-{}-{}", std::process::id(), rand_suffix()));
+        v.push(("redb", Box::new(crate::RedbStore::open(dir).unwrap())));
+    }
+    v
+}
+
+#[cfg(feature = "redb-store")]
+fn rand_suffix() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+#[test]
+fn an_unbound_did_signs_in_as_before_and_is_recorded_unbound() {
+    for (name, anchors) in stores() {
+        anchors.check_and_update("did:mata:x", &roster(1, &[(2, 2)])).unwrap();
+        anchors.check_and_update("did:mata:x", &roster(1, &[(2, 2), (3, 3)])).unwrap();
+        assert_eq!(anchors.pq_anchor("did:mata:x").unwrap(), crate::PqAnchor::default(), "{name}");
+    }
+}
+
+#[test]
+fn a_proved_binding_is_recorded_and_then_required() {
+    for (name, anchors) in stores() {
+        anchors.check_and_update("did:mata:x", &roster(1, &[(2, 2)])).unwrap();
+        anchors.check_and_update("did:mata:x", &bound(roster(1, &[(2, 2), (3, 3)]), 3)).unwrap();
+        assert_eq!(
+            anchors.pq_anchor("did:mata:x").unwrap(),
+            crate::PqAnchor { bound_at: Some(3), verified_through: Some(3) },
+            "{name}"
+        );
+        // A later sign-in without proofs: refused, even on a path that never
+        // asked the verifier (the store holds the ratchet itself).
+        let err = anchors.check_and_update("did:mata:x", &roster(1, &[(2, 2), (3, 3), (4, 4)])).unwrap_err();
+        assert!(matches!(err, RpError::PqDowngrade { bound_at: 3, .. }), "{name}: {err:?}");
+        // Proving it again moves the mark.
+        anchors.check_and_update("did:mata:x", &bound(roster(1, &[(2, 2), (3, 3), (4, 4)]), 3)).unwrap();
+        assert_eq!(
+            anchors.pq_anchor("did:mata:x").unwrap(),
+            crate::PqAnchor { bound_at: Some(3), verified_through: Some(4) },
+            "{name}"
+        );
+        // A binding at another version is another history.
+        let err = anchors
+            .check_and_update("did:mata:x", &bound(roster(1, &[(2, 2), (3, 3), (4, 4), (5, 5)]), 5))
+            .unwrap_err();
+        assert!(matches!(err, RpError::PqDowngrade { bound_at: 3, .. }), "{name}: {err:?}");
+    }
+}
+
+/// A refused sign-in must not move the anchor.
+#[test]
+fn a_refused_sign_in_records_nothing() {
+    for (name, anchors) in stores() {
+        anchors.check_and_update("did:mata:x", &bound(roster(1, &[(2, 2)]), 2)).unwrap();
+        let before = anchors.pq_anchor("did:mata:x").unwrap();
+        let _ = anchors.check_and_update("did:mata:x", &roster(1, &[(2, 2), (3, 3)])).unwrap_err();
+        assert_eq!(anchors.pq_anchor("did:mata:x").unwrap(), before, "{name}");
+        // And v3 is still unseen: a proved v3 is accepted afterwards.
+        anchors.check_and_update("did:mata:x", &bound(roster(1, &[(2, 2), (3, 3)]), 2)).unwrap();
+    }
+}
+
+// ─── The anchor store sees the session's presented roster ─────────────────
+
+/// An anchor store that records every roster it was lent, then defers to
+/// the in-memory store.
+struct RecordingAnchors {
+    seen: std::sync::Mutex<Vec<(String, crate::PresentedRoster)>>,
+    inner: InMemoryAnchorStore,
+}
+
+impl AnchorStore for RecordingAnchors {
+    fn check_and_update(&self, did: &str, presented: &crate::PresentedRoster) -> Result<(), RpError> {
+        self.seen.lock().unwrap().push((did.to_owned(), presented.clone()));
+        self.inner.check_and_update(did, presented)
+    }
+
+    fn pq_anchor(&self, did: &str) -> Result<crate::PqAnchor, RpError> {
+        self.inner.pq_anchor(did)
+    }
+}
+
+#[test]
+fn anchor_store_is_lent_the_sessions_presented_roster() {
+    // The Authenticator lends the session's roster hashes to the store
+    // instead of cloning them; the store must see exactly what
+    // presented_roster() builds, and the returned session must still hold
+    // its hashes.
+    let identity = IdentityFixture::new("genesis", "dev-laptop");
+    let phone = DeviceKey::new("new-phone", "dev-phone");
+    let recorder = Arc::new(RecordingAnchors {
+        seen: std::sync::Mutex::new(Vec::new()),
+        inner: InMemoryAnchorStore::new(),
+    });
+    let auth = Authenticator::new(Arc::new(InMemoryNonceStore::new()), recorder.clone());
+
+    let v1 = fresh_identity(&identity);
+    let laptop_signer = InMemoryDeviceSigner::new("dev-laptop", make_signing_key("genesis"));
+    let v2 = two_device_identity(&identity, &phone);
+    let phone_signer = InMemoryDeviceSigner::new("dev-phone", make_signing_key("new-phone"));
+
+    let mut sessions = Vec::new();
+
+    let nonce = auth.issue_nonce(NOW).unwrap();
+    let jwt = mint_jwt(&v1, &laptop_signer, RP, &nonce, IAT);
+    sessions.push(auth.authenticate(&jwt, &VerifyParams::new(RP, &nonce, NOW)).unwrap());
+
+    let nonce = auth.issue_nonce(NOW).unwrap();
+    let jwt = mint_jwt(&v2, &phone_signer, RP, &nonce, IAT);
+    sessions.push(auth.authenticate_with_embedded_nonce(&jwt, RP, NOW, 120).unwrap());
+
+    let nonce = auth.issue_nonce(NOW).unwrap();
+    let jwt = mint_jwt(&v2, &phone_signer, RP, &nonce, IAT);
+    sessions.push(auth.authenticate_with_embedded_nonce_pq(&jwt, None, RP, NOW, 120).unwrap());
+
+    let seen = recorder.seen.lock().unwrap();
+    assert_eq!(seen.len(), sessions.len());
+    for (session, (did, presented)) in sessions.iter().zip(seen.iter()) {
+        assert_eq!(did, &session.did);
+        assert_eq!(presented, &session.presented_roster());
+        assert!(!session.roster_hashes.is_empty(), "the session keeps its roster hashes");
+    }
+    assert_eq!(sessions[0].roster_hashes.len(), 1);
+    assert_eq!(sessions[1].roster_hashes.len(), 2);
+
+    // A refused check (the rollback) still leaves the store's view intact.
+    drop(seen);
+    let nonce = auth.issue_nonce(NOW).unwrap();
+    let jwt = mint_jwt(&v1, &laptop_signer, RP, &nonce, IAT);
+    let err = auth.authenticate(&jwt, &VerifyParams::new(RP, &nonce, NOW)).unwrap_err();
+    assert!(matches!(err, RpError::Rollback { .. }), "got {err:?}");
+    let seen = recorder.seen.lock().unwrap();
+    assert_eq!(seen.last().unwrap().1, sessions[0].presented_roster());
 }
 
 // ─── Session expiry helpers ─────────────────────────────────────────────────
@@ -451,6 +688,42 @@ mod routes {
         assert_eq!(
             body_json(response).await["error"].as_str().unwrap(),
             "nonce_rejected"
+        );
+    }
+
+    /// A relying party whose anchor store is full answers a new DID with 503
+    /// `anchor_capacity`, as a full nonce store answers with 503
+    /// `nonce_capacity`: the service is out of room, the person did nothing
+    /// wrong.
+    #[tokio::test]
+    async fn a_full_anchor_store_is_service_unavailable() {
+        let auth = Authenticator::new(
+            Arc::new(InMemoryNonceStore::new()),
+            Arc::new(InMemoryAnchorStore::with_max_dids(0)),
+        );
+        let app = router(Arc::new(MidRp::new(MidRpConfig::new(RP), auth)));
+        let response = app
+            .clone()
+            .oneshot(post_json("/auth/mid/nonce", "{}".into()))
+            .await
+            .unwrap();
+        let nonce = body_json(response).await["nonce"].as_str().unwrap().to_owned();
+        let (identity, signer) = single_device_setup();
+        let snapshot = fresh_identity(&identity);
+        let iat = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let jwt = mint_jwt(&snapshot, &signer, RP, &nonce, iat);
+        let body = serde_json::json!({ "jwt": jwt }).to_string();
+        let response = app
+            .oneshot(post_json("/auth/mid/verify", body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body_json(response).await["error"].as_str().unwrap(),
+            "anchor_capacity"
         );
     }
 

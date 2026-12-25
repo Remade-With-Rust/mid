@@ -9,7 +9,11 @@
 use thiserror::Error;
 
 /// The single error type returned by [`crate::verify_mid_response`].
+///
+/// `#[non_exhaustive]` since 0.3.0 (ADR 0017 added the `Pq*` variants): match
+/// with a wildcard arm, so later variants are not a breaking change.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum VerifyError {
     // ─── JWS shape / encoding ──────────────────────────────────────────────
     /// The JWT string did not have exactly 3 dot-separated segments.
@@ -101,6 +105,22 @@ pub enum VerifyError {
     #[error("signature bytes are not a valid P-256 r||s (zero or out-of-range scalar)")]
     SignatureInvalidScalars,
 
+    // ─── Size ──────────────────────────────────────────────────────────────
+    /// The roster history is larger than any real account's: more chain
+    /// links than [`crate::checks::MAX_CHAIN_LINKS`], or one roster with more
+    /// verification methods than [`crate::checks::MAX_ROSTER_METHODS`].
+    /// Refused before any signature is checked, since every link costs a
+    /// full signature verification.
+    #[error("roster history too large: {count} {what}, at most {max} allowed")]
+    RosterTooLarge {
+        /// What was counted: `"chain links"` or `"verification methods in one roster"`.
+        what: &'static str,
+        /// How many the token carried.
+        count: usize,
+        /// The most allowed.
+        max: usize,
+    },
+
     // ─── Cryptographic checks ──────────────────────────────────────────────
     /// The genesis roster's self-signature did not verify against the key
     /// recoverable from the DID. Either the genesis roster was tampered
@@ -108,6 +128,23 @@ pub enum VerifyError {
     /// hold the genesis key.
     #[error("genesis roster self-signature is invalid (does not verify against key encoded in DID)")]
     GenesisSignatureInvalid,
+
+    /// The genesis roster names a different DID than the token's issuer. A
+    /// genesis roster is the start of its own DID's history, and every MATA
+    /// app makes it for that DID.
+    #[error("the genesis roster names {genesis_did}, not the issuer")]
+    GenesisDidMismatch {
+        /// The DID the genesis roster names.
+        genesis_did: String,
+    },
+
+    /// The genesis roster's version is not 1. Every genesis roster is
+    /// version 1; the first chain link is version 2.
+    #[error("genesis roster has version {got}, expected 1")]
+    GenesisVersionNotOne {
+        /// The version it carried.
+        got: u64,
+    },
 
     /// A roster chain entry was signed by a verification method that is
     /// not present in the prior entry's roster — the chain is broken.
@@ -184,6 +221,108 @@ pub enum VerifyError {
     ForkDetected {
         /// The version the RP recorded, whose roster this token does not carry.
         version: u64,
+    },
+
+    // ─── Roster v2: post-quantum proofs (ADR 0017) ───────────────────────────
+    /// A bound roster breaks the shape rules (ADR 0017 rule 2): no pair, too
+    /// many pairs, not exactly one root, or a method of another DID.
+    #[error("roster v{version} is not a valid post-quantum roster: {reason}")]
+    PqShape {
+        /// The roster version at fault.
+        version: u64,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+
+    /// The proofs name a different DID than the token's issuer.
+    #[error("post-quantum proofs are for a different DID than the token")]
+    PqProofDidMismatch,
+
+    /// A roster version that needs a post-quantum proof has none.
+    #[error("roster v{version} carries no post-quantum proof")]
+    PqProofMissing {
+        /// The version without a proof.
+        version: u64,
+    },
+
+    /// A proof was offered for a version that needs none (before the binding,
+    /// at or below the RP's verified mark, absent, or out of order).
+    #[error("a post-quantum proof for roster v{version} was not asked for")]
+    PqProofUnexpected {
+        /// The version of the unexpected proof.
+        version: u64,
+    },
+
+    /// A proof field is not valid base64url of the right length.
+    #[error("the post-quantum proof for roster v{version} has a malformed {what}")]
+    PqProofMalformed {
+        /// The roster version.
+        version: u64,
+        /// Which field.
+        what: &'static str,
+    },
+
+    /// The proof names a signer that is not a post-quantum method of the
+    /// roster the rules require (this roster at the binding, the prior one after).
+    #[error("roster v{version}: post-quantum signer `{kid}` is not in the roster it must come from")]
+    PqSignerNotInRoster {
+        /// The roster version.
+        version: u64,
+        /// The kid the proof named.
+        kid: String,
+    },
+
+    /// The key in the proof does not open the method's commitment.
+    #[error("roster v{version}: the key offered for `{kid}` does not match its commitment")]
+    PqCommitmentMismatch {
+        /// The roster version.
+        version: u64,
+        /// The method's kid.
+        kid: String,
+    },
+
+    /// A post-quantum signature did not verify.
+    #[error("roster v{version}: the post-quantum {which} signature is invalid")]
+    PqSignatureInvalid {
+        /// The roster version.
+        version: u64,
+        /// `"pair"`, `"root"`, `"token"`, or `"new pair"` / `"new root"` for
+        /// the signature of a key the version brings in.
+        which: &'static str,
+    },
+
+    /// A roster version brings in a post-quantum key (a pair or root whose
+    /// commitment the prior roster does not hold; at the binding, a pair
+    /// besides the one that signed) and the proof carries no signature by
+    /// that key over the version (ADR 0017 rule 4). Without it the prior
+    /// keys alone could move the roster to a key nobody holds.
+    #[error("roster v{version} brings in post-quantum key `{kid}` without that key's signature")]
+    PqNewKeySignatureMissing {
+        /// The roster version.
+        version: u64,
+        /// The new method's kid.
+        kid: String,
+    },
+
+    /// A bound roster's sign-in carried no post-quantum signature over the
+    /// token itself (ADR 0017 rule 8).
+    #[error("the post-quantum proofs do not sign this token")]
+    PqTokenProofMissing,
+
+    /// A version that changes the post-quantum methods, or the binding
+    /// version, carries no root signature.
+    #[error("roster v{version} changes the post-quantum keys without a root signature")]
+    PqRootSignatureMissing {
+        /// The roster version.
+        version: u64,
+    },
+
+    /// A relying party that has seen this DID bound was shown a sign-in
+    /// without valid proofs (ADR 0017 §4, the ratchet).
+    #[error("this identity is post-quantum bound since roster v{bound_at}; the sign-in did not prove it")]
+    PqDowngrade {
+        /// The version at which the RP first saw the binding.
+        bound_at: u64,
     },
 
     /// A roster chain entry names a different DID than the token's issuer.

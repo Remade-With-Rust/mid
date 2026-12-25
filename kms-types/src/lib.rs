@@ -40,12 +40,17 @@ mod did;
 mod did_document;
 mod error;
 mod nonce;
+mod pq;
 mod roster;
 
 pub use assertion::SignedAssertion;
 pub use did_document::DidDocumentV2;
 pub use error::VerifyError;
 pub use nonce::NonceEnvelope;
+pub use pq::{
+    envelope_version_of, PqKeys, PqRosterProof, RosterUpdateV2, PQ_PAIR_KEY_LEN, PQ_PAIR_SIG_LEN,
+    PQ_ROOT_KEY_LEN, PQ_ROOT_SIG_LEN, PQ_ROSTER_PAIR_CONTEXT, PQ_ROSTER_ROOT_CONTEXT,
+};
 pub use roster::{RosterEntry, RosterUpdate, ROSTER_HARD_CAP, ROSTER_SIGNED_AT_TOLERANCE_SECS};
 
 /// `did:mata:<base58-pubkey>` shape check. ASCII-only, length 32–48 in the

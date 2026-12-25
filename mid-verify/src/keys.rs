@@ -17,6 +17,9 @@
 //! we'll prepend the `p256-pub` multicodec varint `[0x80, 0x24]` and
 //! decode accordingly. The wire-format bump goes through a follow-on ADR.
 
+use std::sync::Arc;
+
+use mata_ecdsa::PreparedKey;
 use p256::ecdsa::VerifyingKey;
 
 use crate::error::VerifyError;
@@ -28,7 +31,7 @@ use crate::error::VerifyError;
 /// (legacy UUID-shaped DIDs from kms-types, malformed bytes, wrong
 /// length) is rejected.
 pub fn pubkey_from_did(did: &str) -> Result<VerifyingKey, VerifyError> {
-    point_for_did(&key_bytes_from_did(did)?, did)
+    point_for_did(&key_bytes_from_did(did)?, did).map(|k| *k.verifying_key())
 }
 
 /// The 33 SEC1-compressed bytes a `did:mata:` names, before they are decoded
@@ -66,19 +69,26 @@ fn key33_remembered(s: &str) -> Option<[u8; 33]> {
     Some(k)
 }
 
-/// Base58 that is exactly 33 bytes (a compressed SEC1 key), decoded straight
-/// into the array: anything longer overflows it and is refused, anything
-/// shorter is refused by length.
+/// Base58 that is exactly 33 bytes of a COMPRESSED SEC1 key (tag 0x02 or 0x03),
+/// decoded straight into the array: anything longer overflows it and is refused,
+/// anything shorter is refused by length.
+///
+/// The tag is checked because SEC1 has a second 33-byte form, the compact point
+/// (tag 0x05, x only), which `VerifyingKey::from_sec1_bytes` also accepts. A DID is
+/// always the compressed form ([`did_from_pubkey`]), so a compact suffix would be a
+/// second DID for the same key: two names for one identity at every relying party
+/// and in the registry (found 2026-12-24 by the registry's `is_canonical` oracle).
 fn key33_from_base58(s: &str) -> Option<[u8; 33]> {
     let mut out = [0u8; 33];
     match bs58::decode(s).onto(&mut out[..]) {
-        Ok(33) => Some(out),
+        Ok(33) if matches!(out[0], 0x02 | 0x03) => Some(out),
         _ => None,
     }
 }
 
-/// The point behind [`key_bytes_from_did`]'s bytes.
-pub(crate) fn point_for_did(bytes: &[u8; 33], did: &str) -> Result<VerifyingKey, VerifyError> {
+/// The point behind [`key_bytes_from_did`]'s bytes, prepared for
+/// `mata_ecdsa::verify_prehash_prepared`.
+pub(crate) fn point_for_did(bytes: &[u8; 33], did: &str) -> Result<Arc<PreparedKey>, VerifyError> {
     decoded_point(bytes).ok_or_else(|| VerifyError::MalformedDid { did: did.to_string() })
 }
 
@@ -90,21 +100,29 @@ pub(crate) fn point_for_did(bytes: &[u8; 33], did: &str) -> Result<VerifyingKey,
 /// function of the 33 bytes, and only keys that decoded are kept, so a hit
 /// returns exactly what decoding would. Bounded like the signature set in
 /// `checks`: cleared at the cap and refilled.
-fn decoded_point(bytes: &[u8; 33]) -> Option<VerifyingKey> {
+///
+/// Each key is kept prepared (`mata_ecdsa::PreparedKey`: the key and its odd
+/// multiples `Q, 3Q, .., 15Q`), so a verify under a remembered key skips that
+/// precomputation too. `PreparedKey::from_sec1_bytes` accepts exactly the
+/// keys `VerifyingKey::from_sec1_bytes` does. Memory: an entry is the 33
+/// bytes and a pointer in the map plus about 860 bytes behind the `Arc`
+/// (the prepared key, about 840, and the counts), so the cap holds about
+/// 3.7 MB at most.
+fn decoded_point(bytes: &[u8; 33]) -> Option<Arc<PreparedKey>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     const CAP: usize = 4096;
-    static POINTS: OnceLock<Mutex<HashMap<[u8; 33], VerifyingKey>>> = OnceLock::new();
+    static POINTS: OnceLock<Mutex<HashMap<[u8; 33], Arc<PreparedKey>>>> = OnceLock::new();
     let points = POINTS.get_or_init(Default::default);
-    if let Some(k) = points.lock().ok().and_then(|m| m.get(bytes).copied()) {
+    if let Some(k) = points.lock().ok().and_then(|m| m.get(bytes).cloned()) {
         return Some(k);
     }
-    let key = VerifyingKey::from_sec1_bytes(bytes).ok()?;
+    let key = Arc::new(PreparedKey::from_sec1_bytes(bytes).ok()?);
     if let Ok(mut m) = points.lock() {
         if m.len() >= CAP {
             m.clear();
         }
-        m.insert(*bytes, key);
+        m.insert(*bytes, Arc::clone(&key));
     }
     Some(key)
 }
@@ -117,7 +135,7 @@ fn decoded_point(bytes: &[u8; 33]) -> Option<VerifyingKey> {
 /// error reporting — if decoding fails, the error names which VM was
 /// at fault so an RP debugging a forged response can correlate.
 pub fn pubkey_from_multibase(mb: &str, vm_id: &str) -> Result<VerifyingKey, VerifyError> {
-    point_for_vm(&key_bytes_from_multibase(mb, vm_id)?, vm_id)
+    point_for_vm(&key_bytes_from_multibase(mb, vm_id)?, vm_id).map(|k| *k.verifying_key())
 }
 
 /// The 33 SEC1-compressed bytes a `publicKeyMultibase` holds, before they are
@@ -130,8 +148,9 @@ pub(crate) fn key_bytes_from_multibase(mb: &str, vm_id: &str) -> Result<[u8; 33]
     key33_remembered(suffix).ok_or_else(|| VerifyError::MalformedVmPubkey { vm_id: vm_id.to_string() })
 }
 
-/// The point behind [`key_bytes_from_multibase`]'s bytes.
-pub(crate) fn point_for_vm(bytes: &[u8; 33], vm_id: &str) -> Result<VerifyingKey, VerifyError> {
+/// The point behind [`key_bytes_from_multibase`]'s bytes, prepared for
+/// `mata_ecdsa::verify_prehash_prepared`.
+pub(crate) fn point_for_vm(bytes: &[u8; 33], vm_id: &str) -> Result<Arc<PreparedKey>, VerifyError> {
     decoded_point(bytes).ok_or_else(|| VerifyError::MalformedVmPubkey { vm_id: vm_id.to_string() })
 }
 
@@ -163,7 +182,11 @@ mod tests {
 
     #[test]
     fn key33_decoding_matches_decoding_to_a_vec() {
-        let old = |s: &str| -> Option<[u8; 33]> { bs58::decode(s).into_vec().ok()?.try_into().ok() };
+        // The old decode, plus the compressed-tag rule (see key33_from_base58).
+        let old = |s: &str| -> Option<[u8; 33]> {
+            let b: [u8; 33] = bs58::decode(s).into_vec().ok()?.try_into().ok()?;
+            matches!(b[0], 0x02 | 0x03).then_some(b)
+        };
         let mut cases: Vec<String> = Vec::new();
         for len in [0usize, 1, 32, 33, 34, 40] {
             for fill in [0u8, 1, 0x7f, 0xff] {
@@ -172,6 +195,15 @@ mod tests {
                     v[0] = 0; // leading zero bytes encode as '1's
                     v[1] = 0;
                 }
+                cases.push(bs58::encode(&v).into_string());
+            }
+        }
+        // 33 bytes under every interesting tag: the compressed tags decode, the
+        // others (zero, uncompressed, compact, hybrid) are refused.
+        for tag in [0x00u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0xff] {
+            for fill in [0u8, 1, 0x7f, 0xff] {
+                let mut v = vec![fill; 33];
+                v[0] = tag;
                 cases.push(bs58::encode(&v).into_string());
             }
         }
@@ -231,6 +263,22 @@ mod tests {
         // Right alphabet, wrong length when decoded.
         let err = pubkey_from_did("did:mata:abc123").unwrap_err();
         matches!(err, VerifyError::MalformedDid { .. });
+    }
+
+    #[test]
+    fn a_compact_sec1_key_is_not_a_second_name_for_the_same_key() {
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        let vk = *p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap().verifying_key();
+        let compressed: [u8; 33] = vk.to_encoded_point(true).as_bytes().try_into().unwrap();
+        let mut compact = compressed;
+        compact[0] = 0x05;
+        assert!(VerifyingKey::from_sec1_bytes(&compact).is_ok(), "p256 takes the compact form, so the tag check is what refuses it");
+        let did = did_from_pubkey(&vk);
+        assert!(pubkey_from_did(&did).is_ok());
+        let compact_b58 = bs58::encode(compact).into_string();
+        assert!(pubkey_from_did(&format!("did:mata:{compact_b58}")).is_err());
+        assert!(pubkey_from_multibase(&format!("z{compact_b58}"), "did:mata:x#device-0").is_err());
+        assert!(pubkey_from_multibase(&multibase_from_pubkey(&vk), "did:mata:x#device-0").is_ok());
     }
 
     #[test]

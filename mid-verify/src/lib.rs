@@ -57,8 +57,11 @@
 pub mod checks;
 mod error;
 pub mod keys;
+pub mod pq;
 
 pub use error::VerifyError;
+pub use mid_issuer::pq::{PqPairProof, PqRootProof, PqRosterProof, PqRosterProofs};
+pub use pq::PqRosterStatus;
 pub use keys::{did_from_pubkey, multibase_from_pubkey, pubkey_from_did, pubkey_from_multibase};
 
 // Re-export the wire-format types from mid-issuer so RPs only need one
@@ -195,8 +198,9 @@ pub fn verify_mid_response(jwt: &str, config: &VerifyConfig) -> Result<VerifiedM
         Some(&config.expected_nonce),
         config.now_unix_secs,
         config.max_iat_skew_secs,
+        None,
     )
-    .map(|(verified, _)| verified)
+    .map(|(verified, _, _)| verified)
 }
 
 /// [`verify_mid_response`] for a relying party that reads the nonce out of
@@ -214,8 +218,72 @@ pub fn verify_mid_response_echoed_nonce(
     now_unix_secs: u64,
     max_iat_skew_secs: u64,
 ) -> Result<(VerifiedMid, String), VerifyError> {
-    verify_inner(jwt, expected_audience, None, now_unix_secs, max_iat_skew_secs)
+    verify_inner(jwt, expected_audience, None, now_unix_secs, max_iat_skew_secs, None)
+        .map(|(verified, nonce, _)| (verified, nonce))
 }
+
+/// What a relying party knows about a DID's post-quantum binding, from its
+/// own anchor (ADR 0017 §4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PqAnchor {
+    /// The binding version this RP verified for the DID
+    /// ([`PqRosterStatus::Bound::binding_version`]). `Some` makes the binding
+    /// mandatory from then on (the ratchet), at that same version.
+    pub bound_at: Option<u64>,
+    /// The highest roster version whose proofs this RP has verified, so only
+    /// later versions need proofs. Only meaningful together with
+    /// [`VerifiedMid::check_continuity`] against the same anchor, which proves
+    /// the presented history contains the roster the RP verified.
+    pub verified_through: Option<u64>,
+}
+
+/// [`verify_mid_response`] plus the roster v2 post-quantum checks (ADR 0017).
+///
+/// `proofs` is the [`PqRosterProofs`] document from the sign-in body, if the
+/// wallet sent one. After the four ES256 checks pass, the post-quantum
+/// layer is checked against `anchor`:
+///
+/// - a DID this RP has seen bound (`anchor.bound_at`) must present valid
+///   proofs for every version above `anchor.verified_through`, or the call
+///   fails with [`VerifyError::PqDowngrade`];
+/// - otherwise an unbound or unproven roster signs in as today, and a proved
+///   one returns [`PqRosterStatus::Bound`] for the RP to record.
+///
+/// The RP must still run [`VerifiedMid::check_continuity`] against its
+/// anchor, exactly as before.
+pub fn verify_mid_response_pq(
+    jwt: &str,
+    config: &VerifyConfig,
+    proofs: Option<&PqRosterProofs>,
+    anchor: PqAnchor,
+) -> Result<(VerifiedMid, PqRosterStatus), VerifyError> {
+    verify_inner(
+        jwt,
+        &config.expected_audience,
+        Some(&config.expected_nonce),
+        config.now_unix_secs,
+        config.max_iat_skew_secs,
+        Some((proofs, anchor)),
+    )
+    .map(|(verified, _, status)| (verified, status.expect("asked for a post-quantum status")))
+}
+
+/// [`verify_mid_response_echoed_nonce`] plus the roster v2 checks, as
+/// [`verify_mid_response_pq`]. The caller must still prove and consume the
+/// returned nonce.
+pub fn verify_mid_response_echoed_nonce_pq(
+    jwt: &str,
+    expected_audience: &str,
+    now_unix_secs: u64,
+    max_iat_skew_secs: u64,
+    proofs: Option<&PqRosterProofs>,
+    anchor: PqAnchor,
+) -> Result<(VerifiedMid, String, PqRosterStatus), VerifyError> {
+    verify_inner(jwt, expected_audience, None, now_unix_secs, max_iat_skew_secs, Some((proofs, anchor)))
+        .map(|(verified, nonce, status)| (verified, nonce, status.expect("asked for a post-quantum status")))
+}
+
+type PqRequest<'a> = Option<(Option<&'a PqRosterProofs>, PqAnchor)>;
 
 fn verify_inner(
     jwt: &str,
@@ -223,17 +291,18 @@ fn verify_inner(
     expected_nonce: Option<&str>,
     now_unix_secs: u64,
     max_iat_skew_secs: u64,
-) -> Result<(VerifiedMid, String), VerifyError> {
+    pq_request: PqRequest<'_>,
+) -> Result<(VerifiedMid, String, Option<PqRosterStatus>), VerifyError> {
     // 1. Split JWS into segments + decode header/payload.
-    let parts = checks::split_jws(jwt)?;
-    checks::validate_jws_header(&parts.header_bytes)?;
+    let parts = checks::split_jws_checking_header(jwt)?;
     let mut payload: MidJwtPayload = serde_json::from_slice(&parts.payload_bytes)?;
 
     // 2. Metadata checks: audience, nonce, expiry, not-yet-valid.
     if payload.aud != expected_audience {
         return Err(VerifyError::AudienceMismatch {
             expected: expected_audience.to_string(),
-            actual: payload.aud.clone(),
+            // Moved, not copied: the payload is dropped on this return.
+            actual: payload.aud,
         });
     }
     if expected_nonce.is_some_and(|n| payload.nonce != n) {
@@ -265,6 +334,19 @@ fn verify_inner(
     checks::check_current_vm_in_head(&payload)?;
     checks::check_jws_signature(&payload, parts.signing_input, parts.signature_b64)?;
 
+    // 3b. Roster v2 (ADR 0017), on the chain the ES256 checks just accepted.
+    let pq_status = match pq_request {
+        None => None,
+        Some((proofs, anchor)) => Some(pq::check_pq_against_anchor(
+            &payload.iss,
+            &payload.embedded_genesis_roster,
+            &payload.embedded_roster_chain,
+            proofs,
+            anchor,
+            parts.signing_input,
+        )?),
+    };
+
     // 4. current_version for the RP's anchoring + rollback detection; the
     //    roster hashes came out of step 3.
     let current_version = payload
@@ -275,7 +357,8 @@ fn verify_inner(
 
     let nonce = std::mem::take(&mut payload.nonce);
     let verified = VerifiedMid {
-        did: payload.iss.clone(),
+        // Moved out, as claims and aud are: nothing reads the payload after.
+        did: payload.iss,
         genesis_roster_hash,
         current_version,
         claims: payload.claims,
@@ -284,7 +367,7 @@ fn verify_inner(
         aud: payload.aud,
         roster_hashes,
     };
-    Ok((verified, nonce))
+    Ok((verified, nonce, pq_status))
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────────
@@ -659,6 +742,70 @@ mod tests {
         ));
     }
 
+    /// A remembered signature answers with the hash hashing gives: the roster
+    /// hashes are the same on the first verify (checked and hashed in full)
+    /// and on every one after (remembered), and they are the SHA-256 of the
+    /// canonical bytes.
+    #[test]
+    fn remembered_roster_hashes_are_the_hashes_of_the_canonical_bytes() {
+        let identity = IdentityFixture::new("genesis-remember-hash", "dev-laptop");
+        let new_device = DeviceKey::new("new-phone-remember-hash", "dev-phone");
+        let snapshot = two_device_identity(&identity, &new_device);
+        let signer =
+            InMemoryDeviceSigner::new("dev-phone", make_signing_key("new-phone-remember-hash"));
+        let jwt = mint_jwt(&snapshot, &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        let config = fresh_config(1_716_700_010, "nonce-abc");
+        let expected: Vec<(u64, [u8; 32])> = vec![
+            (
+                1,
+                Sha256::digest(mid_issuer::canonical::genesis_canonical_bytes(&snapshot.genesis_roster))
+                    .into(),
+            ),
+            (
+                2,
+                Sha256::digest(mid_issuer::canonical::chain_entry_canonical_bytes(
+                    &snapshot.roster_chain[0],
+                ))
+                .into(),
+            ),
+        ];
+        for _ in 0..3 {
+            let verified = verify_mid_response(&jwt, &config).unwrap();
+            assert_eq!(verified.roster_hashes, expected);
+            assert_eq!(verified.genesis_roster_hash, expected[0].1);
+        }
+    }
+
+    /// The proof store's chain check, over the parts, answers what the
+    /// sign-in checks answer over a token carrying the same parts.
+    #[test]
+    fn roster_chain_over_parts_matches_the_payload_checks() {
+        let identity = IdentityFixture::new("genesis-parts", "dev-laptop");
+        let new_device = DeviceKey::new("new-phone-parts", "dev-phone");
+        let snapshot = two_device_identity(&identity, &new_device);
+        let signer = InMemoryDeviceSigner::new("dev-phone", make_signing_key("new-phone-parts"));
+        let jwt = mint_jwt(&snapshot, &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        let verified = verify_mid_response(&jwt, &fresh_config(1_716_700_010, "nonce-abc")).unwrap();
+        let did = identity.did();
+        let parts = pq::verify_roster_chain(&did, &snapshot.genesis_roster, &snapshot.roster_chain).unwrap();
+        assert_eq!(parts, verified.roster_hashes);
+
+        // A chain entry naming another DID: the same refusal both ways.
+        let mut chain = snapshot.roster_chain.clone();
+        chain[0].did = "did:mata:someone-else".into();
+        let payload_err = {
+            let payload: MidJwtPayload = serde_json::from_slice(
+                &checks::split_jws(&jwt).unwrap().payload_bytes,
+            )
+            .unwrap();
+            let payload = MidJwtPayload { embedded_roster_chain: chain.clone(), ..payload };
+            checks::roster_chain_hashes(&payload, &mut Vec::new()).unwrap_err()
+        };
+        let parts_err = pq::verify_roster_chain(&did, &snapshot.genesis_roster, &chain).unwrap_err();
+        assert_eq!(format!("{payload_err:?}"), format!("{parts_err:?}"));
+        assert!(matches!(parts_err, VerifyError::ChainEntryDidMismatch { entry_version: 2, .. }));
+    }
+
     #[test]
     fn tampered_genesis_signature_rejected() {
         let identity = IdentityFixture::new("device-A", "dev-laptop");
@@ -894,6 +1041,159 @@ mod tests {
             verify_mid_response(&jwt, &fresh_config(1_716_700_010, "nonce-abc")),
             Err(VerifyError::ChainEntryDidMismatch { entry_version: 2, .. })
         ));
+    }
+
+    /// A genesis roster that names another DID, or carries a version other
+    /// than 1, is refused although the DID's own genesis key signed it. The
+    /// proof store refused the first already; now the sign-in checks agree.
+    #[test]
+    fn a_genesis_roster_of_another_did_or_version_is_refused() {
+        let identity = IdentityFixture::new("genesis-own-roster", "dev-laptop");
+        let signer = InMemoryDeviceSigner::new("dev-laptop", make_signing_key("genesis-own-roster"));
+        let config = fresh_config(1_716_700_010, "nonce-abc");
+        let did = identity.did();
+        let resigned = |change: &dyn Fn(&mut EmbeddedGenesisRoster)| {
+            let mut snapshot = fresh_identity(&identity);
+            change(&mut snapshot.genesis_roster);
+            snapshot.genesis_roster.self_signed_by_genesis_key =
+                sign_genesis(&snapshot.genesis_roster, &identity.genesis.signing_key);
+            snapshot
+        };
+
+        let other_did = resigned(&|g: &mut EmbeddedGenesisRoster| g.did = "did:mata:someone-else".into());
+        let jwt = mint_jwt(&other_did, &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        match verify_mid_response(&jwt, &config) {
+            Err(VerifyError::GenesisDidMismatch { genesis_did }) => assert_eq!(genesis_did, "did:mata:someone-else"),
+            other => panic!("expected GenesisDidMismatch, got {other:?}"),
+        }
+        // The proof store keeps the error it always gave.
+        assert!(matches!(
+            pq::verify_roster_chain(&did, &other_did.genesis_roster, &[]),
+            Err(VerifyError::GenesisSignatureInvalid)
+        ));
+
+        let seventh = resigned(&|g: &mut EmbeddedGenesisRoster| g.version = 7);
+        let jwt = mint_jwt(&seventh, &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        match verify_mid_response(&jwt, &config) {
+            Err(VerifyError::GenesisVersionNotOne { got: 7 }) => {}
+            other => panic!("expected GenesisVersionNotOne, got {other:?}"),
+        }
+        assert!(matches!(
+            pq::verify_roster_chain(&did, &seventh.genesis_roster, &[]),
+            Err(VerifyError::GenesisVersionNotOne { got: 7 })
+        ));
+
+        // Unchanged, the same roster re-signed verifies.
+        let same = resigned(&|_: &mut EmbeddedGenesisRoster| {});
+        verify_mid_response(&mint_jwt(&same, &signer, "https://acme.com", "nonce-abc", 1_716_700_000), &config)
+            .expect("the DID's own genesis at version 1 verifies");
+    }
+
+    /// A history with more links than any real account is refused before any
+    /// signature is checked: in the sign-in checks, on the echoed-nonce path
+    /// (where no nonce has been proven yet), and in the proof store's chain
+    /// and post-quantum checks. The links here carry no signature at all, so
+    /// a refusal that is not a size refusal shows a signature was looked at.
+    #[test]
+    fn a_roster_history_past_the_link_cap_is_refused_before_any_signature() {
+        let identity = IdentityFixture::new("genesis-link-cap", "dev-laptop");
+        let signer = InMemoryDeviceSigner::new("dev-laptop", make_signing_key("genesis-link-cap"));
+        let config = fresh_config(1_716_700_010, "nonce-abc");
+        // `links` chain entries, each listing the genesis device, none signed.
+        let with_links = |links: usize| {
+            let mut snapshot = fresh_identity(&identity);
+            snapshot.roster_chain = (0..links as u64)
+                .map(|i| EmbeddedRosterChainEntry {
+                    version: 2 + i,
+                    did: identity.did(),
+                    verification_methods: vec![identity.vm_for(&identity.genesis)],
+                    signed_at: 1_710_000_000 + i,
+                    signed_by_signer_in_prior_roster: String::new(),
+                    signer_kid: identity.genesis.device_id.clone(),
+                })
+                .collect::<Vec<_>>();
+            snapshot
+        };
+
+        // At the cap the links are checked, and the first unsigned one fails.
+        let at_cap = mint_jwt(&with_links(checks::MAX_CHAIN_LINKS), &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        let err = verify_mid_response(&at_cap, &config).unwrap_err();
+        assert!(matches!(err, VerifyError::SignatureWrongLength { actual: 0 }), "got {err:?}");
+
+        // One past it: refused by size, before the first link's signature.
+        let past = with_links(checks::MAX_CHAIN_LINKS + 1);
+        let jwt = mint_jwt(&past, &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        match verify_mid_response(&jwt, &config) {
+            Err(VerifyError::RosterTooLarge { what, count, max }) => {
+                assert_eq!(what, "chain links");
+                assert_eq!((count, max), (checks::MAX_CHAIN_LINKS + 1, checks::MAX_CHAIN_LINKS));
+            }
+            other => panic!("expected RosterTooLarge, got {other:?}"),
+        }
+        let err = verify_mid_response_echoed_nonce(&jwt, "https://acme.com", 1_716_700_010, 120).unwrap_err();
+        assert!(matches!(err, VerifyError::RosterTooLarge { .. }), "got {err:?}");
+        let did = identity.did();
+        let err = pq::verify_roster_chain(&did, &past.genesis_roster, &past.roster_chain).unwrap_err();
+        assert!(matches!(err, VerifyError::RosterTooLarge { .. }), "got {err:?}");
+        let err = pq::check_pq_roster(&did, &past.genesis_roster, &past.roster_chain, None, None, None).unwrap_err();
+        assert!(matches!(err, VerifyError::RosterTooLarge { .. }), "got {err:?}");
+    }
+
+    /// A roster listing more methods than any real account is refused, in the
+    /// genesis and in a chain link, although every signature in it is good.
+    /// At the cap it verifies.
+    #[test]
+    fn a_roster_with_more_methods_than_the_cap_is_refused() {
+        let identity = IdentityFixture::new("genesis-method-cap", "dev-laptop");
+        let signer = InMemoryDeviceSigner::new("dev-laptop", make_signing_key("genesis-method-cap"));
+        let config = fresh_config(1_716_700_010, "nonce-abc");
+        let did = identity.did();
+        // The genesis device first, then `n - 1` more methods; signed properly.
+        let methods = |n: usize| {
+            let mut vms = vec![identity.vm_for(&identity.genesis)];
+            vms.extend((1..n).map(|i| VerificationMethod {
+                id: format!("{did}#extra-{i}"),
+                ..identity.vm_for(&identity.genesis)
+            }));
+            vms
+        };
+        let with_genesis_methods = |n: usize| {
+            let mut snapshot = fresh_identity(&identity);
+            snapshot.genesis_roster.verification_methods = methods(n);
+            snapshot.genesis_roster.self_signed_by_genesis_key =
+                sign_genesis(&snapshot.genesis_roster, &identity.genesis.signing_key);
+            snapshot
+        };
+
+        let at_cap = mint_jwt(&with_genesis_methods(checks::MAX_ROSTER_METHODS), &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        verify_mid_response(&at_cap, &config).expect("a roster at the cap verifies");
+
+        let past = mint_jwt(&with_genesis_methods(checks::MAX_ROSTER_METHODS + 1), &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        match verify_mid_response(&past, &config) {
+            Err(VerifyError::RosterTooLarge { what, count, max }) => {
+                assert_eq!(what, "verification methods in one roster");
+                assert_eq!((count, max), (checks::MAX_ROSTER_METHODS + 1, checks::MAX_ROSTER_METHODS));
+            }
+            other => panic!("expected RosterTooLarge, got {other:?}"),
+        }
+
+        // The same list in a chain link, signed by the genesis device.
+        let mut chained = fresh_identity(&identity);
+        let mut entry = EmbeddedRosterChainEntry {
+            version: 2,
+            did: did.clone(),
+            verification_methods: methods(checks::MAX_ROSTER_METHODS + 1),
+            signed_at: 1_710_000_000,
+            signed_by_signer_in_prior_roster: String::new(),
+            signer_kid: identity.genesis.device_id.clone(),
+        };
+        entry.signed_by_signer_in_prior_roster = sign_chain_entry(&entry, &identity.genesis.signing_key);
+        chained.roster_chain.push(entry);
+        let jwt = mint_jwt(&chained, &signer, "https://acme.com", "nonce-abc", 1_716_700_000);
+        let err = verify_mid_response(&jwt, &config).unwrap_err();
+        assert!(matches!(err, VerifyError::RosterTooLarge { count, .. } if count == checks::MAX_ROSTER_METHODS + 1), "got {err:?}");
+        let err = pq::verify_roster_chain(&did, &chained.genesis_roster, &chained.roster_chain).unwrap_err();
+        assert!(matches!(err, VerifyError::RosterTooLarge { .. }), "got {err:?}");
     }
 
     // ─── Rollback detection (caller-side) ──────────────────────────────────

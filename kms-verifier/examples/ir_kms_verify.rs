@@ -5,6 +5,9 @@
 //! and wrong-purpose assertions are refused. Clock, nonces and keys are
 //! fixed, so the count is exact. Prints work-parity anchors.
 
+#[path = "../../mid-signin/examples/ir_common/cg.rs"]
+mod cg;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -65,18 +68,23 @@ fn entry(k: &SigningKey, dev: u32) -> RosterEntry {
     }
 }
 
+/// The wallet's half: not counted (collection paused while signing).
 fn sign(env: &NonceEnvelope, k: &SigningKey, device: &str) -> SignedAssertion {
+    cg::off();
     let raw: Signature = k.sign_prehash(&env.canonical_bytes()).expect("sign");
-    SignedAssertion {
+    let a = SignedAssertion {
         envelope_version: SignedAssertion::CURRENT_VERSION,
         envelope_type: SignedAssertion::TYPE.into(),
         nonce_envelope: env.clone(),
         device_id: device.into(),
         signature: raw.normalize_s().unwrap_or(raw).to_bytes().to_vec(),
-    }
+    };
+    cg::on();
+    a
 }
 
 fn roster_update(did: &str, prior: u64, roster: Vec<RosterEntry>, signer: &str, k: &SigningKey) -> RosterUpdate {
+    cg::off();
     let mut u = RosterUpdate {
         envelope_version: RosterUpdate::CURRENT_VERSION,
         envelope_type: RosterUpdate::TYPE.to_string(),
@@ -90,10 +98,14 @@ fn roster_update(did: &str, prior: u64, roster: Vec<RosterEntry>, signer: &str, 
     };
     let sig: Signature = k.sign_prehash(&u.canonical_bytes()).expect("sign");
     u.signature = sig.normalize_s().unwrap_or(sig).to_bytes().to_vec();
+    cg::on();
     u
 }
 
 fn main() {
+    if std::env::var_os("IR_GEN").is_some() {
+        return;
+    }
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     rt.block_on(run());
 }
@@ -127,6 +139,8 @@ async fn run() {
             .await;
     }
 
+    // Measured from here: the verifier's work only.
+    cg::on();
     let mut fnv = Fnv(0xcbf2_9ce4_8422_2325);
     let (mut ok, mut refused) = (0u64, 0u64);
     let mut note = |r: Result<String, String>, fnv: &mut Fnv| match r {
@@ -170,5 +184,6 @@ async fn run() {
         note(r.map(|v| format!("{}|{}|{}", v.did, v.signer_device_id, v.new_roster_version)).map_err(|e| e.to_string()), &mut fnv);
     }
     drop(note);
-    println!("kverify ok {ok} refused {refused} fnv {:016x}", fnv.0);
+    cg::off();
+    println!("ANCHOR kverify ok {ok} refused {refused} fnv {:016x}", fnv.0);
 }

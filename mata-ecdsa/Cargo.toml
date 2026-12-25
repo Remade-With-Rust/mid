@@ -1,6 +1,6 @@
 [package]
 name = "mata-ecdsa"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
 edition = "2021"
@@ -14,3 +14,11 @@ crate-type = ["rlib"]
 # reimplements field or point math: this crate only changes HOW the
 # generator multiple in a verification is formed.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# P-384 verification (`p384_verify`), for the ECDSA half of the post-quantum
+# pair signatures. `alloc` gives `primeorder` its batch inversion, which makes
+# the affine tables in one inversion.
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "arithmetic", "alloc"], optional = true }
+
+[features]
+default = []
+p384 = ["dep:p384"]

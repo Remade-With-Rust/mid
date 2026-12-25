@@ -30,8 +30,22 @@ fn is_valid_base58_suffix(suffix: &str) -> bool {
     if suffix.len() < 32 || suffix.len() > 48 {
         return false;
     }
-    suffix.chars().all(is_base58_char)
+    // Every base58 character is ASCII, so a byte test is the same test: a
+    // multi-byte character's bytes are all >= 0x80 and none is in the table.
+    suffix.bytes().all(|b| BASE58[b as usize])
 }
+
+/// [`is_base58_char`] for each byte value, so the suffix check reads bytes
+/// instead of decoding UTF-8 a character at a time.
+const BASE58: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < 128 {
+        table[i] = is_base58_char(i as u8 as char);
+        i += 1;
+    }
+    table
+};
 
 /// Legacy UUID suffix: lowercase hex with `-` separators at positions 8/13/18/23.
 /// Total length 36 (8+1+4+1+4+1+4+1+12). Matches what `uuid::Uuid::to_string()`
@@ -58,7 +72,7 @@ fn is_valid_uuid_suffix(suffix: &str) -> bool {
 
 /// Bitcoin base58 alphabet: `123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz`.
 /// Excludes `0`, `O`, `I`, `l`.
-fn is_base58_char(c: char) -> bool {
+const fn is_base58_char(c: char) -> bool {
     matches!(c,
         '1'..='9'
         | 'A'..='H'
@@ -154,5 +168,41 @@ mod tests {
         assert!(!is_valid_did("did:mata:0123456789ABCDEFGHJKLMNPQRSTUVWX"));
         // Contains 'I' (excluded)
         assert!(!is_valid_did("did:mata:123456789ABCDEFGHIJKLMNPQRSTUVWXY"));
+    }
+
+    /// The check as it was: character by character.
+    fn old_base58_suffix(suffix: &str) -> bool {
+        if suffix.len() < 32 || suffix.len() > 48 {
+            return false;
+        }
+        suffix.chars().all(is_base58_char)
+    }
+
+    /// The byte table agrees with the character test for every character
+    /// up to U+07FF and a sample above (multi-byte ones included), in every
+    /// position of a suffix, at and around both length bounds.
+    #[test]
+    fn byte_table_matches_the_char_test() {
+        let base = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mut chars: Vec<char> = (0u32..0x800).filter_map(char::from_u32).collect();
+        chars.extend(['\u{2028}', '\u{FEFF}', '\u{1F600}', '\u{10FFFF}', '\u{FF10}']);
+        for len in [31usize, 32, 33, 40, 47, 48, 49] {
+            let ok: String = base.chars().cycle().take(len).collect();
+            assert_eq!(is_valid_base58_suffix(&ok), old_base58_suffix(&ok), "{ok}");
+            for &c in &chars {
+                for pos in [0, len / 2, len.saturating_sub(1)] {
+                    let mut s: Vec<char> = ok.chars().collect();
+                    s[pos] = c;
+                    let s: String = s.into_iter().collect();
+                    assert_eq!(is_valid_base58_suffix(&s), old_base58_suffix(&s), "{s:?}");
+                    let did = format!("did:mata:{s}");
+                    assert_eq!(
+                        is_valid_did(&did),
+                        old_base58_suffix(&s) || is_valid_uuid_suffix(&s),
+                        "{did:?}"
+                    );
+                }
+            }
+        }
     }
 }

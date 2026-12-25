@@ -30,6 +30,15 @@ pub enum RpError {
         max_live: usize,
     },
 
+    /// The anchor store holds as many DIDs as it may and this DID is not one
+    /// of them, so it cannot be anchored. DIDs it already holds keep signing
+    /// in; it never forgets one to make room.
+    #[error("anchor store at capacity ({max_dids} DIDs): cannot anchor a new DID")]
+    AnchorCapacity {
+        /// The store's configured ceiling on anchored DIDs.
+        max_dids: usize,
+    },
+
     /// A known DID presented a different genesis roster than first recorded —
     /// possible identity spoofing.
     #[error("genesis roster mismatch for DID {did}: possible identity spoofing")]
@@ -63,6 +72,17 @@ pub enum RpError {
         /// The recorded version whose roster this token does not carry.
         version: u64,
     },
+    /// This RP recorded the DID as post-quantum bound (ADR 0017), and this
+    /// sign-in did not prove the same binding: no proofs, or another history.
+    #[error("DID {did} is post-quantum bound since roster v{bound_at}; this sign-in did not prove it")]
+    PqDowngrade {
+        /// The DID.
+        did: String,
+        /// The binding version this RP recorded.
+        bound_at: u64,
+    },
+
+    /// The session's token is at or past its expiry.
     #[error("session expired: exp={exp}, now={now}")]
     SessionExpired {
         /// The session's `exp`, Unix seconds.
@@ -89,8 +109,10 @@ impl RpError {
             RpError::GenesisMismatch { .. } => "genesis_mismatch",
             RpError::Rollback { .. } => "rollback_detected",
             RpError::Fork { .. } => "roster_fork",
+            RpError::PqDowngrade { .. } => "pq_downgrade",
             RpError::SessionExpired { .. } => "session_expired",
             RpError::Store(_) => "store_failure",
+            RpError::AnchorCapacity { .. } => "anchor_capacity",
         }
     }
 }

@@ -108,6 +108,30 @@ pub struct MidJwtPayload {
     pub embedded_verification_method: EmbeddedVerificationMethod,
 }
 
+/// A borrowed twin of [`MidJwtPayload`], used only to serialise a payload
+/// while minting. Building the owned payload would deep-clone the whole
+/// snapshot (claims, genesis roster, every chain entry) just to write it
+/// out and drop it.
+///
+/// The field names, their order and their serde attributes MUST stay
+/// exactly as in [`MidJwtPayload`]: serde_json writes a borrowed `&str`,
+/// `&[T]` or `&BTreeMap` exactly as it writes the owned value, so the two
+/// produce the same bytes. A test in `issuer.rs` pins that on several
+/// snapshots; change both structs together or not at all.
+#[derive(Serialize)]
+pub(crate) struct MidJwtPayloadRef<'a> {
+    pub(crate) iss: &'a str,
+    pub(crate) sub: &'a str,
+    pub(crate) aud: &'a str,
+    pub(crate) iat: u64,
+    pub(crate) exp: u64,
+    pub(crate) nonce: &'a str,
+    pub(crate) claims: &'a BTreeMap<String, ClaimValue>,
+    pub(crate) embedded_genesis_roster: &'a EmbeddedGenesisRoster,
+    pub(crate) embedded_roster_chain: &'a [EmbeddedRosterChainEntry],
+    pub(crate) embedded_verification_method: &'a EmbeddedVerificationMethod,
+}
+
 /// A single claim value with provenance metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimValue {
@@ -147,7 +171,7 @@ pub enum AttestedBy {
 /// The genesis roster envelope — version 1, self-signed by the genesis
 /// device's signing key (the key whose public form is encoded in the DID
 /// identifier).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddedGenesisRoster {
     /// Always 1 for the genesis envelope.
     pub version: u64,
@@ -167,7 +191,7 @@ pub struct EmbeddedGenesisRoster {
 
 /// One entry in the wallet-signed roster chain. Each entry is signed by a
 /// verification method present in the prior entry's roster.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddedRosterChainEntry {
     /// Monotonically increasing across the chain. genesis is version 1; the
     /// first chain entry is version 2.
@@ -216,6 +240,21 @@ pub struct EmbeddedVerificationMethod {
     pub controller: String,
     /// Multibase-encoded public key.
     pub public_key_multibase: String,
+}
+
+impl EmbeddedVerificationMethod {
+    /// Whether `vm` is exactly this method: id, type, controller and key.
+    ///
+    /// `mid-verify` accepts a token only when its signing method is in the
+    /// head roster whole (an id-only match let a stranger's key sit under a
+    /// rostered id). The issuer and the snapshot builder ask the same
+    /// question, so a wallet never mints a token every relying party refuses.
+    pub(crate) fn is_method(&self, vm: &VerificationMethod) -> bool {
+        vm.id == self.id
+            && vm.public_key_multibase == self.public_key_multibase
+            && vm.vm_type == self.vm_type
+            && vm.controller == self.controller
+    }
 }
 
 #[cfg(test)]

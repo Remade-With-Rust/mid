@@ -51,13 +51,26 @@ pub const CHAIN_ENTRY_DOMAIN: &[u8] = b"mid-roster-chain-v1";
 /// `self_signed_by_genesis_key` signature covers. The signature field itself
 /// is NOT included.
 pub fn genesis_canonical_bytes(genesis: &EmbeddedGenesisRoster) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(GENESIS_DOMAIN.len() + 64);
+    // Sized exactly, so the buffer is allocated once and never grown.
+    let mut buf = Vec::with_capacity(genesis_canonical_len(genesis));
+    genesis_canonical_bytes_into(genesis, &mut buf);
+    buf
+}
+
+/// The length of [`genesis_canonical_bytes`], without building them.
+pub fn genesis_canonical_len(genesis: &EmbeddedGenesisRoster) -> usize {
+    GENESIS_DOMAIN.len() + 8 + string_len(&genesis.did) + vms_len(&genesis.verification_methods) + 8
+}
+
+/// [`genesis_canonical_bytes`], appended to `buf`. Reserve
+/// [`genesis_canonical_len`] first (plus anything the caller appends after)
+/// for a single allocation.
+pub fn genesis_canonical_bytes_into(genesis: &EmbeddedGenesisRoster, buf: &mut Vec<u8>) {
     buf.extend_from_slice(GENESIS_DOMAIN);
     buf.extend_from_slice(&genesis.version.to_be_bytes());
-    push_string(&mut buf, &genesis.did);
-    push_vms(&mut buf, &genesis.verification_methods);
+    push_string(buf, &genesis.did);
+    push_vms(buf, &genesis.verification_methods);
     buf.extend_from_slice(&genesis.signed_at.to_be_bytes());
-    buf
 }
 
 /// Compute the canonical bytes that a chain entry's
@@ -65,14 +78,50 @@ pub fn genesis_canonical_bytes(genesis: &EmbeddedGenesisRoster) -> Vec<u8> {
 /// itself is NOT included; `signer_kid` IS included (it identifies which
 /// VM produced the signature, so it must be bound to the message).
 pub fn chain_entry_canonical_bytes(entry: &EmbeddedRosterChainEntry) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(CHAIN_ENTRY_DOMAIN.len() + 64);
+    // Sized exactly, so the buffer is allocated once and never grown.
+    let mut buf = Vec::with_capacity(chain_entry_canonical_len(entry));
+    chain_entry_canonical_bytes_into(entry, &mut buf);
+    buf
+}
+
+/// The length of [`chain_entry_canonical_bytes`], without building them.
+pub fn chain_entry_canonical_len(entry: &EmbeddedRosterChainEntry) -> usize {
+    CHAIN_ENTRY_DOMAIN.len()
+        + 8
+        + string_len(&entry.did)
+        + vms_len(&entry.verification_methods)
+        + 8
+        + string_len(&entry.signer_kid)
+}
+
+/// [`chain_entry_canonical_bytes`], appended to `buf`. Reserve
+/// [`chain_entry_canonical_len`] first (plus anything the caller appends
+/// after) for a single allocation.
+pub fn chain_entry_canonical_bytes_into(entry: &EmbeddedRosterChainEntry, buf: &mut Vec<u8>) {
     buf.extend_from_slice(CHAIN_ENTRY_DOMAIN);
     buf.extend_from_slice(&entry.version.to_be_bytes());
-    push_string(&mut buf, &entry.did);
-    push_vms(&mut buf, &entry.verification_methods);
+    push_string(buf, &entry.did);
+    push_vms(buf, &entry.verification_methods);
     buf.extend_from_slice(&entry.signed_at.to_be_bytes());
-    push_string(&mut buf, &entry.signer_kid);
-    buf
+    push_string(buf, &entry.signer_kid);
+}
+
+/// What [`push_string`] writes: a 4-byte length, then the bytes.
+fn string_len(s: &str) -> usize {
+    4 + s.len()
+}
+
+/// What [`push_vms`] writes: a 4-byte count, then four strings per method.
+fn vms_len(vms: &[VerificationMethod]) -> usize {
+    4 + vms
+        .iter()
+        .map(|vm| {
+            string_len(&vm.id)
+                + string_len(&vm.vm_type)
+                + string_len(&vm.controller)
+                + string_len(&vm.public_key_multibase)
+        })
+        .sum::<usize>()
 }
 
 fn push_string(buf: &mut Vec<u8>, s: &str) {
@@ -188,6 +237,63 @@ mod tests {
             chain_entry_canonical_bytes(&e2),
             "signer_kid MUST be bound to the signature"
         );
+    }
+
+    /// The builders before they were sized: the same pushes into a buffer
+    /// that grows. The sized ones must give the same bytes, and the lengths
+    /// must be exact.
+    fn old_genesis(genesis: &EmbeddedGenesisRoster) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(GENESIS_DOMAIN.len() + 64);
+        buf.extend_from_slice(GENESIS_DOMAIN);
+        buf.extend_from_slice(&genesis.version.to_be_bytes());
+        push_string(&mut buf, &genesis.did);
+        push_vms(&mut buf, &genesis.verification_methods);
+        buf.extend_from_slice(&genesis.signed_at.to_be_bytes());
+        buf
+    }
+
+    fn old_chain_entry(entry: &EmbeddedRosterChainEntry) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(CHAIN_ENTRY_DOMAIN.len() + 64);
+        buf.extend_from_slice(CHAIN_ENTRY_DOMAIN);
+        buf.extend_from_slice(&entry.version.to_be_bytes());
+        push_string(&mut buf, &entry.did);
+        push_vms(&mut buf, &entry.verification_methods);
+        buf.extend_from_slice(&entry.signed_at.to_be_bytes());
+        push_string(&mut buf, &entry.signer_kid);
+        buf
+    }
+
+    #[test]
+    fn sized_builders_match_the_growing_ones_and_their_lengths_are_exact() {
+        let ids: Vec<String> = (0..12).map(|i| format!("did:mata:abc#dev-{}", "x".repeat(i * 7))).collect();
+        for n in 0..ids.len() {
+            let refs: Vec<&str> = ids[..n].iter().map(String::as_str).collect();
+            let mut g = make_genesis(&refs, 1000 + n as u64);
+            g.did = "d".repeat(n * 13);
+            let bytes = genesis_canonical_bytes(&g);
+            assert_eq!(bytes, old_genesis(&g));
+            assert_eq!(bytes.len(), genesis_canonical_len(&g));
+            assert_eq!(bytes.capacity(), bytes.len());
+            let mut into = b"prefix".to_vec();
+            genesis_canonical_bytes_into(&g, &mut into);
+            assert_eq!(&into[6..], bytes.as_slice());
+
+            let e = EmbeddedRosterChainEntry {
+                version: 2 + n as u64,
+                did: g.did.clone(),
+                verification_methods: g.verification_methods.clone(),
+                signed_at: 2000,
+                signed_by_signer_in_prior_roster: "placeholder".into(),
+                signer_kid: "k".repeat(n * 3),
+            };
+            let bytes = chain_entry_canonical_bytes(&e);
+            assert_eq!(bytes, old_chain_entry(&e));
+            assert_eq!(bytes.len(), chain_entry_canonical_len(&e));
+            assert_eq!(bytes.capacity(), bytes.len());
+            let mut into = b"prefix".to_vec();
+            chain_entry_canonical_bytes_into(&e, &mut into);
+            assert_eq!(&into[6..], bytes.as_slice());
+        }
     }
 
     #[test]

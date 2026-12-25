@@ -6,7 +6,7 @@
 //!    VM is in head roster, DIDs match).
 //! 2. Validates all `required` claims in the request are present in the
 //!    approved-claims map.
-//! 3. Assembles the [`MidJwtPayload`] from the snapshot + request.
+//! 3. Assembles the [`crate::MidJwtPayload`] from the snapshot + request.
 //! 4. JSON-serializes the payload.
 //! 5. Hands off to [`crate::jws::build_jws_compact`] for ES256 signing.
 //!
@@ -20,7 +20,7 @@
 
 use crate::error::MidIssuerError;
 use crate::jws::build_jws_compact;
-use crate::types::{IdentitySnapshot, MidJwtPayload, RpRequest};
+use crate::types::{IdentitySnapshot, MidJwtPayloadRef, RpRequest, VerificationMethod};
 use kms_client::DeviceSigner;
 
 /// Default token lifetime — 1 hour. RPs that want longer-lived sessions
@@ -62,10 +62,11 @@ pub fn build_mid_jwt(
         });
     }
 
-    let head_vms = head_roster_verification_method_ids(snapshot);
-    if !head_vms
+    // The whole method, key included, as mid-verify checks it: a rostered id
+    // with another key, type or controller is refused by every relying party.
+    if !head_roster_verification_methods(snapshot)
         .iter()
-        .any(|id| id == &snapshot.current_verification_method.id)
+        .any(|vm| snapshot.current_verification_method.is_method(vm))
     {
         return Err(MidIssuerError::SignerNotInHeadRoster(
             snapshot.current_verification_method.id.clone(),
@@ -95,37 +96,49 @@ pub fn build_mid_jwt(
 
     // ─── Assemble the payload ────────────────────────────────────────────
 
-    let payload = MidJwtPayload {
-        iss: snapshot.did.clone(),
-        sub: snapshot.did.clone(),
-        aud: request.rp_origin.clone(),
-        iat,
-        exp,
-        nonce: request.nonce.clone(),
-        claims: snapshot.approved_claims.clone(),
-        embedded_genesis_roster: snapshot.genesis_roster.clone(),
-        embedded_roster_chain: snapshot.roster_chain.clone(),
-        embedded_verification_method: snapshot.current_verification_method.clone(),
-    };
-
-    let payload_json = serde_json::to_vec(&payload)?;
+    let payload_json = serialize_payload(request, snapshot, iat, exp)?;
 
     // ─── Sign and return ─────────────────────────────────────────────────
 
     build_jws_compact(&payload_json, signer)
 }
 
-/// Return the verification-method IDs in the head roster of the chain.
+/// Serialise the payload for `request` and `snapshot`.
+///
+/// Writes a borrowed view of the snapshot rather than an owned
+/// [`crate::MidJwtPayload`], which would deep-clone the claims, the genesis roster
+/// and every chain entry only to drop them after serialising. The bytes are
+/// the same: see the `borrowed_payload_bytes_equal_owned_payload_bytes` test.
+fn serialize_payload(
+    request: &RpRequest,
+    snapshot: &IdentitySnapshot,
+    iat: u64,
+    exp: u64,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let payload = MidJwtPayloadRef {
+        iss: &snapshot.did,
+        sub: &snapshot.did,
+        aud: &request.rp_origin,
+        iat,
+        exp,
+        nonce: &request.nonce,
+        claims: &snapshot.approved_claims,
+        embedded_genesis_roster: &snapshot.genesis_roster,
+        embedded_roster_chain: &snapshot.roster_chain,
+        embedded_verification_method: &snapshot.current_verification_method,
+    };
+    serde_json::to_vec(&payload)
+}
+
+/// Return the verification methods in the head roster of the chain.
 /// If the chain is empty, the head is the genesis roster.
-fn head_roster_verification_method_ids(snapshot: &IdentitySnapshot) -> Vec<String> {
+///
+/// Borrowed rather than collected into cloned ids: the only caller asks a
+/// yes/no membership question, so copying every id would be thrown away.
+fn head_roster_verification_methods(snapshot: &IdentitySnapshot) -> &[VerificationMethod] {
     match snapshot.roster_chain.last() {
-        Some(head) => head.verification_methods.iter().map(|vm| vm.id.clone()).collect(),
-        None => snapshot
-            .genesis_roster
-            .verification_methods
-            .iter()
-            .map(|vm| vm.id.clone())
-            .collect(),
+        Some(head) => &head.verification_methods,
+        None => &snapshot.genesis_roster.verification_methods,
     }
 }
 
@@ -135,8 +148,8 @@ fn head_roster_verification_method_ids(snapshot: &IdentitySnapshot) -> Vec<Strin
 mod tests {
     use super::*;
     use crate::types::{
-        AttestedBy, ClaimRequest, ClaimValue, EmbeddedGenesisRoster, EmbeddedVerificationMethod,
-        VerificationMethod,
+        AttestedBy, ClaimRequest, ClaimValue, EmbeddedGenesisRoster, EmbeddedRosterChainEntry,
+        EmbeddedVerificationMethod, MidJwtPayload, VerificationMethod,
     };
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use kms_client::InMemoryDeviceSigner;
@@ -245,6 +258,32 @@ mod tests {
         }
     }
 
+    /// mid-verify accepts a token only when its whole signing method (id,
+    /// type, controller, key) is in the head roster. A rostered id with
+    /// another key (a rekeyed device, a stale vault), another type, or a head
+    /// method of another controller must not be minted: every RP refuses it.
+    #[test]
+    fn a_rostered_id_with_another_method_is_not_minted() {
+        let signer = make_test_signer("dev-laptop");
+        let request = fixture_request(vec![]);
+        assert!(build_mid_jwt(&request, &fixture_snapshot("dev-laptop"), &signer, 1_716_700_000).is_ok());
+        let changes: [fn(&mut IdentitySnapshot); 3] = [
+            |s| s.current_verification_method.public_key_multibase = "z6MkOther".into(),
+            |s| s.current_verification_method.vm_type = "JsonWebKey2020".into(),
+            |s| s.genesis_roster.verification_methods[0].controller = "did:mata:other".into(),
+        ];
+        for change in changes {
+            let mut snapshot = fixture_snapshot("dev-laptop");
+            change(&mut snapshot);
+            match build_mid_jwt(&request, &snapshot, &signer, 1_716_700_000) {
+                Err(MidIssuerError::SignerNotInHeadRoster(id)) => {
+                    assert_eq!(id, "did:mata:abc123#dev-laptop")
+                }
+                other => panic!("expected SignerNotInHeadRoster, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn did_vm_mismatch_errors() {
         let signer = make_test_signer("dev-laptop");
@@ -324,5 +363,200 @@ mod tests {
             (parts, sig)
         };
         assert_eq!(head_a, head_b, "header + payload segments must be byte-identical");
+    }
+    /// The payload as minting built it before the borrowed view: an owned
+    /// [`MidJwtPayload`] cloned out of the snapshot. Kept as the oracle.
+    fn owned_payload_json(
+        request: &RpRequest,
+        snapshot: &IdentitySnapshot,
+        iat: u64,
+        exp: u64,
+    ) -> Vec<u8> {
+        let payload = MidJwtPayload {
+            iss: snapshot.did.clone(),
+            sub: snapshot.did.clone(),
+            aud: request.rp_origin.clone(),
+            iat,
+            exp,
+            nonce: request.nonce.clone(),
+            claims: snapshot.approved_claims.clone(),
+            embedded_genesis_roster: snapshot.genesis_roster.clone(),
+            embedded_roster_chain: snapshot.roster_chain.clone(),
+            embedded_verification_method: snapshot.current_verification_method.clone(),
+        };
+        serde_json::to_vec(&payload).unwrap()
+    }
+
+    fn chain_vm(did: &str, device_id: &str, key: &str) -> VerificationMethod {
+        VerificationMethod {
+            id: format!("{did}#{device_id}"),
+            vm_type: "EcdsaSecp256r1VerificationKey2019".into(),
+            controller: did.into(),
+            public_key_multibase: key.into(),
+        }
+    }
+
+    /// Snapshots covering every field shape: no claims, claims with and
+    /// without the optional provenance fields and with nested JSON values,
+    /// an empty chain, a chain of several entries, and strings that need
+    /// JSON escaping.
+    fn oracle_snapshots() -> Vec<IdentitySnapshot> {
+        let mut out = Vec::new();
+
+        out.push(fixture_snapshot("dev-laptop"));
+
+        let mut with_claims = fixture_snapshot("dev-phone");
+        with_claims.approved_claims.insert(
+            "did".into(),
+            ClaimValue {
+                value: serde_json::Value::String(with_claims.did.clone()),
+                attested_by: AttestedBy::SelfAttested,
+                verified_at_signup: None,
+                computed_at: None,
+                formula_version: None,
+            },
+        );
+        with_claims.approved_claims.insert(
+            "email".into(),
+            ClaimValue {
+                value: serde_json::Value::String("tim\"quoted\"@example.com\n".into()),
+                attested_by: AttestedBy::SelfAttested,
+                verified_at_signup: Some(true),
+                computed_at: None,
+                formula_version: None,
+            },
+        );
+        with_claims.approved_claims.insert(
+            "level".into(),
+            ClaimValue {
+                value: serde_json::json!({"score": 7, "tiers": [1, 2.5, null, true], "z": {"a": "b"}}),
+                attested_by: AttestedBy::SelfAttested,
+                verified_at_signup: Some(false),
+                computed_at: Some(1_716_000_000),
+                formula_version: Some("v3".into()),
+            },
+        );
+        out.push(with_claims);
+
+        let did = "did:mata:abc123";
+        let mut chained = fixture_snapshot("dev-tablet");
+        chained.roster_chain = vec![
+            EmbeddedRosterChainEntry {
+                version: 2,
+                did: did.into(),
+                verification_methods: vec![
+                    chain_vm(did, "dev-laptop", "z6MkA"),
+                    chain_vm(did, "dev-tablet", "z6MkFake"),
+                ],
+                signed_at: 1_700_000_100,
+                signed_by_signer_in_prior_roster: "c2lnLTI".into(),
+                signer_kid: format!("{did}#dev-laptop"),
+            },
+            EmbeddedRosterChainEntry {
+                version: 3,
+                did: did.into(),
+                verification_methods: vec![chain_vm(did, "dev-tablet", "z6MkFake")],
+                signed_at: 1_700_000_200,
+                signed_by_signer_in_prior_roster: "c2lnLTM".into(),
+                signer_kid: format!("{did}#dev-tablet"),
+            },
+        ];
+        chained.approved_claims.insert(
+            "name \u{e9}\u{1F600}".into(),
+            ClaimValue {
+                value: serde_json::Value::String("\u{0}\u{1f}\t</script>".into()),
+                attested_by: AttestedBy::SelfAttested,
+                verified_at_signup: None,
+                computed_at: Some(0),
+                formula_version: None,
+            },
+        );
+        out.push(chained);
+
+        out
+    }
+
+    #[test]
+    fn borrowed_payload_bytes_equal_owned_payload_bytes() {
+        let requests = [
+            fixture_request(vec![]),
+            RpRequest {
+                rp_origin: "https://rp.example:8443".into(),
+                nonce: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                claims: ClaimRequest {
+                    required: vec![],
+                    optional: vec![],
+                    custom: BTreeMap::new(),
+                },
+            },
+        ];
+        for snapshot in oracle_snapshots() {
+            for request in &requests {
+                for (iat, exp) in [(0, 3600), (1_716_700_000, 1_716_703_600), (u64::MAX - 1, u64::MAX)] {
+                    assert_eq!(
+                        serialize_payload(request, &snapshot, iat, exp).unwrap(),
+                        owned_payload_json(request, &snapshot, iat, exp),
+                        "borrowed and owned payloads must serialise to the same bytes"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn minted_payload_segment_equals_owned_payload_encoding() {
+        let request = fixture_request(vec![]);
+        for snapshot in oracle_snapshots() {
+            let device_id = snapshot
+                .current_verification_method
+                .id
+                .rsplit('#')
+                .next()
+                .unwrap()
+                .to_string();
+            let signer = make_test_signer(&device_id);
+            let iat = 1_716_700_000;
+            let jwt = match build_mid_jwt(&request, &snapshot, &signer, iat) {
+                Ok(jwt) => jwt,
+                // The chained snapshot's head roster lists dev-tablet only,
+                // and its current method is dev-tablet, so every snapshot
+                // here mints; a refusal would be a fixture bug.
+                Err(e) => panic!("fixture snapshot must mint: {e:?}"),
+            };
+            let payload_segment = jwt.split('.').nth(1).unwrap();
+            let expected = URL_SAFE_NO_PAD.encode(owned_payload_json(
+                &request,
+                &snapshot,
+                iat,
+                iat + DEFAULT_TOKEN_LIFETIME_SECS,
+            ));
+            assert_eq!(payload_segment, expected);
+        }
+    }
+    #[test]
+    fn head_roster_check_uses_the_chain_head_not_earlier_rosters() {
+        let signer = make_test_signer("dev-laptop");
+        let request = fixture_request(vec![]);
+        // The chained snapshot: genesis lists dev-tablet, entry 2 lists
+        // dev-laptop and dev-tablet, the head (entry 3) lists dev-tablet.
+        let mut snapshot = oracle_snapshots().remove(2);
+        assert!(build_mid_jwt(&request, &snapshot, &signer, 1_716_700_000).is_ok());
+
+        // dev-laptop was rostered in entry 2 but dropped from the head. Its whole method
+        // (key included) is the one entry 2 lists, so only the head rule can refuse it.
+        snapshot.current_verification_method.id = "did:mata:abc123#dev-laptop".into();
+        snapshot.current_verification_method.public_key_multibase = "z6MkA".into();
+        match build_mid_jwt(&request, &snapshot, &signer, 1_716_700_000) {
+            Err(MidIssuerError::SignerNotInHeadRoster(id)) => {
+                assert_eq!(id, "did:mata:abc123#dev-laptop")
+            }
+            other => panic!("expected SignerNotInHeadRoster, got {other:?}"),
+        }
+
+        // With the chain gone, the genesis roster is the head again.
+        snapshot.roster_chain.clear();
+        snapshot.current_verification_method.id = "did:mata:abc123#dev-tablet".into();
+        snapshot.current_verification_method.public_key_multibase = "z6MkFake".into();
+        assert!(build_mid_jwt(&request, &snapshot, &signer, 1_716_700_000).is_ok());
     }
 }

@@ -6,27 +6,45 @@
 //! `LinearCombination` is the trait's default, and its `mul_by_generator`
 //! carries a "precomputed basepoint tables" TODO). Since `G` never changes,
 //! `u1·G` can instead be read out of a table of multiples of `G` built once:
-//! 64 point additions in place of a 256-step double-and-add.
+//! at most 43 point additions (one per signed 6-bit digit) in place of a
+//! 256-step double-and-add.
+//!
+//! The key's term `u2·Q` cannot use a fixed table, since `Q` changes from
+//! signer to signer, but it need not be constant-time either. `p256` forms it
+//! with a constant-time 4-bit window: it adds a table entry for every window,
+//! zero windows included, and reads each entry by scanning all fifteen.
+//! [`mul_vartime`] instead writes the scalar in signed width-5 digits (wNAF),
+//! keeps only `Q, 3Q, .., 15Q`, skips the zero digits and indexes the table
+//! directly: about 43 additions in place of 64, and no scans.
+//! A caller that verifies under the same key again and again can keep that
+//! small table in a [`PreparedKey`] and call [`verify_prehash_prepared`].
 //!
 //! [`verify_prehash`] is `ecdsa` 0.16's `VerifyingKey::verify_prehash` for a
 //! 32-byte prehash, step for step (`hazmat::verify_prehashed`), with only the
-//! `u1·G` term formed from the table. `u2·Q` is still `p256`'s own
-//! constant-time multiplication, and every point and field operation is
-//! `p256`'s. Correctness therefore rests on one fact, tested exhaustively by
-//! pattern and by thousands of random scalars: [`mul_by_generator`]`(k) == G·k`.
+//! two multiplications formed as above. Every point and field operation is
+//! `p256`'s. Correctness therefore rests on two facts, tested by pattern and by
+//! thousands of random scalars and points: [`mul_by_generator`]`(k) == G·k`
+//! and [`mul_vartime`]`(P, k) == P·k`.
 //!
 //! # Why a variable-time table is safe here, and only here
 //!
 //! Every input to a verification is public: the key, the message hash and the
-//! signature. `u1 = z·s⁻¹` is computed from public values, so the table index
-//! and the zero-digit skips depend on nothing secret, and timing reveals
-//! nothing an observer did not already hold. **Signing is different**: there
-//! the generator is multiplied by the secret per-signature nonce, and a table
-//! read that varies with the scalar would leak the nonce and, from enough
-//! signatures, the key. This crate has no signing entry point, and
-//! [`mul_by_generator`] must never be used with a secret scalar.
+//! signature. `u1 = z·s⁻¹` and `u2 = r·s⁻¹` are computed from public values,
+//! so the table indexes and the zero-digit skips depend on nothing secret, and
+//! timing reveals nothing an observer did not already hold. **Signing is
+//! different**: there the generator is multiplied by the secret per-signature
+//! nonce, and a table read that varies with the scalar would leak the nonce
+//! and, from enough signatures, the key. This crate has no signing entry
+//! point, and neither [`mul_by_generator`] nor [`mul_vartime`] may ever be
+//! used with a secret scalar.
 
 #![forbid(unsafe_code)]
+
+/// ECDSA P-384 verification on the same plan (behind the `p384` feature).
+#[cfg(feature = "p384")]
+pub mod p384_verify;
+#[cfg(feature = "p384")]
+pub use p384_verify::{verify_p384_prehash, verify_p384_prehash_prepared, PreparedKey384};
 
 use std::sync::OnceLock;
 
@@ -41,8 +59,9 @@ use p256::{FieldBytes, ProjectivePoint, Scalar, U256};
 const W: usize = 6;
 /// Rows: one per W-bit digit of a 256-bit scalar.
 const ROWS: usize = 256_usize.div_ceil(W);
-/// Entries per row: the nonzero digits 1..2^W.
-const COLS: usize = (1 << W) - 1;
+/// Entries per row: the magnitudes 1..=2^(W-1) of a signed digit. The digits
+/// run from -31 to 32; a negative one is its magnitude's entry, negated.
+const COLS: usize = 1 << (W - 1);
 
 /// Digit `row` of `k` (bits `row*W ..`), from its big-endian bytes.
 #[inline(always)]
@@ -60,10 +79,11 @@ fn digit(bytes: &[u8; 32], row: usize) -> usize {
     ((v >> (bit % 8)) & ((1 << W) - 1)) as usize
 }
 
-/// `table[i * COLS + (d - 1)] = d · 16^i · G` for every row `i` and nonzero
-/// digit `d`: 960 points, built once per process with about 1,150 point
-/// operations. Kept projective: `p256` 0.13 offers no batch inversion for its
-/// field, and converting each entry to affine would cost an inversion apiece.
+/// `table[i * COLS + (m - 1)] = m · 64^i · G` for every row `i` and digit
+/// magnitude `m` in `1..=32`: 43 × 32 = 1,376 points, built once per process
+/// with 31 additions and 6 doublings a row (about 1,590 point operations).
+/// Kept projective: `p256` 0.13 offers no batch inversion for its field, and
+/// converting each entry to affine would cost an inversion apiece.
 fn table() -> &'static [ProjectivePoint] {
     static TABLE: OnceLock<Vec<ProjectivePoint>> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -84,22 +104,220 @@ fn table() -> &'static [ProjectivePoint] {
     })
 }
 
-/// `k · G` from the table: one point addition per nonzero 4-bit digit of `k`.
+/// `k · G` from the table: one point addition or subtraction per nonzero
+/// signed 6-bit digit of `k`.
+///
+/// The unsigned digits `0..=63` are rewritten from the bottom with a carry:
+/// a digit (plus the carry in) above 32 becomes that value minus 64, and
+/// carries one into the next row. The top row holds bits 252..=255 only, so
+/// its digit is at most 15, or 16 with the carry, and never carries out.
 ///
 /// **Variable time in `k`. For public scalars only** (see the module docs).
-/// Every step is `p256`'s complete addition formula, which is correct for any
-/// pair of points, the identity included.
+/// Every step is `p256`'s complete addition formula (subtraction is addition
+/// of the negated point), which is correct for any pair of points, the
+/// identity included.
 pub fn mul_by_generator(k: &Scalar) -> ProjectivePoint {
     let table = table();
     let bytes: [u8; 32] = k.to_repr().into(); // big-endian
     let mut acc = ProjectivePoint::IDENTITY;
+    let mut carry = 0;
     for row in 0..ROWS {
-        let d = digit(&bytes, row);
-        if d != 0 {
-            acc += table[row * COLS + d - 1];
+        let v = digit(&bytes, row) + carry; // 0..=64
+        if v > COLS {
+            // The signed digit is v - 64, in -31..=0.
+            carry = 1;
+            let m = (1 << W) - v;
+            if m != 0 {
+                acc -= table[row * COLS + m - 1];
+            }
+        } else {
+            carry = 0;
+            if v != 0 {
+                acc += table[row * COLS + v - 1];
+            }
+        }
+    }
+    debug_assert_eq!(carry, 0, "the top row never carries out");
+    acc
+}
+
+/// Signed digits of a 256-bit scalar in width 5: one more position than bits,
+/// for the final carry.
+const NAF_LEN: usize = 257;
+
+/// `limbs >>= n` for `n` in `1..=63` (little-endian 64-bit limbs).
+#[inline(always)]
+fn shr(limbs: &mut [u64; 5], n: u32) {
+    for j in 0..4 {
+        limbs[j] = (limbs[j] >> n) | (limbs[j + 1] << (64 - n));
+    }
+    limbs[4] >>= n;
+}
+
+/// The width-5 non-adjacent form of `k`: `k = Σ naf[i]·2^i`, where every
+/// nonzero digit is odd and in `-15..=15` and any two nonzero digits are at
+/// least five positions apart. Also returns one past the highest nonzero
+/// digit (0 when `k` is zero), so the top digit is always nonzero.
+fn wnaf5(k: &Scalar) -> ([i8; NAF_LEN], usize) {
+    let bytes: [u8; 32] = k.to_repr().into(); // big-endian
+    // A fifth limb takes the carry a negative digit can push past bit 255.
+    let mut limbs = [0u64; 5];
+    for (i, limb) in limbs.iter_mut().take(4).enumerate() {
+        let at = 32 - 8 * (i + 1);
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&bytes[at..at + 8]);
+        *limb = u64::from_be_bytes(word);
+    }
+    let mut naf = [0i8; NAF_LEN];
+    let mut len = 0;
+    // `limbs` holds what is left to recode, shifted down by `bit`.
+    let mut bit = 0usize;
+    loop {
+        if limbs[0] == 0 {
+            if limbs == [0; 5] {
+                break;
+            }
+            limbs = [limbs[1], limbs[2], limbs[3], limbs[4], 0];
+            bit += 64;
+            continue;
+        }
+        let tz = limbs[0].trailing_zeros();
+        if tz > 0 {
+            shr(&mut limbs, tz);
+            bit += tz as usize;
+        }
+        // Odd now. Take the low five bits as a signed digit, remove it, and
+        // the remainder is a multiple of 32.
+        let low = (limbs[0] & 0x1f) as i8;
+        limbs[0] &= !0x1f;
+        let d = if low >= 16 {
+            // Subtracting a negative digit adds 32 - low: with the low bits
+            // already cleared, that is adding 32.
+            let (v, mut carry) = limbs[0].overflowing_add(32);
+            limbs[0] = v;
+            for limb in limbs[1..].iter_mut() {
+                if !carry {
+                    break;
+                }
+                let (v, c) = limb.overflowing_add(1);
+                *limb = v;
+                carry = c;
+            }
+            low - 32
+        } else {
+            low
+        };
+        naf[bit] = d;
+        len = bit + 1;
+        shr(&mut limbs, 5);
+        bit += 5;
+    }
+    (naf, len)
+}
+
+/// `P, 3P, 5P, .., 15P`: the table [`mul_vartime`] reads (one doubling and
+/// seven additions).
+fn odd_multiples(p: &ProjectivePoint) -> [ProjectivePoint; 8] {
+    let two = p.double();
+    let mut odd = [*p; 8];
+    for i in 1..8 {
+        odd[i] = odd[i - 1] + two;
+    }
+    odd
+}
+
+/// `k · P` from the odd multiples of `P`, walking the width-5 digits of `k`
+/// from the top: one doubling per position, one addition or subtraction per
+/// nonzero digit.
+fn mul_odd_vartime(odd: &[ProjectivePoint; 8], k: &Scalar) -> ProjectivePoint {
+    let (naf, len) = wnaf5(k);
+    if len == 0 {
+        return ProjectivePoint::IDENTITY;
+    }
+    // Start from the top digit rather than doubling the identity up to it.
+    let top = naf[len - 1];
+    let mut acc = if top > 0 {
+        odd[(top >> 1) as usize]
+    } else {
+        -odd[((-top) >> 1) as usize]
+    };
+    for i in (0..len - 1).rev() {
+        acc = acc.double();
+        let d = naf[i];
+        if d > 0 {
+            acc += odd[(d >> 1) as usize];
+        } else if d < 0 {
+            acc -= odd[((-d) >> 1) as usize];
         }
     }
     acc
+}
+
+/// `k · P` for any point `P`: a signed width-5 window (wNAF) over `p256`'s
+/// complete addition, doubling and negation, so it is correct for every point
+/// and scalar, the identity and zero included.
+///
+/// **Variable time in `k`. For public scalars only** (see the module docs).
+pub fn mul_vartime(p: &ProjectivePoint, k: &Scalar) -> ProjectivePoint {
+    mul_odd_vartime(&odd_multiples(p), k)
+}
+
+/// A verifying key with its per-key work done once: the odd multiples
+/// `Q, 3Q, .., 15Q` that [`verify_prehash`] would otherwise build on every
+/// call (one doubling and seven additions).
+///
+/// For callers that verify many signatures under the same key and already
+/// keep the decoded key, for example in a cache keyed by the key's exact
+/// encoded bytes: keep a `PreparedKey` there instead (made with [`Self::new`]
+/// or, straight from the bytes, [`Self::from_sec1_bytes`]) and call
+/// [`verify_prehash_prepared`]. It holds only public values and owns them
+/// all: about 840 bytes (the 72-byte key and eight 96-byte projective
+/// points), `Send + Sync`, and a clone is a plain copy of those bytes (put it
+/// in an `Arc` to share one without copying).
+#[derive(Clone)]
+pub struct PreparedKey {
+    key: VerifyingKey,
+    odd: [ProjectivePoint; 8],
+}
+
+impl PreparedKey {
+    /// Prepare `key` for [`verify_prehash_prepared`].
+    pub fn new(key: &VerifyingKey) -> Self {
+        let q = ProjectivePoint::from(*key.as_affine());
+        Self { key: *key, odd: odd_multiples(&q) }
+    }
+
+    /// Decode a SEC1-encoded key and prepare it: exactly the keys
+    /// `VerifyingKey::from_sec1_bytes` accepts, and its error otherwise.
+    pub fn from_sec1_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        VerifyingKey::from_sec1_bytes(bytes).map(|k| Self::new(&k))
+    }
+
+    /// The key this was prepared from.
+    pub fn verifying_key(&self) -> &VerifyingKey {
+        &self.key
+    }
+}
+
+impl From<&VerifyingKey> for PreparedKey {
+    fn from(key: &VerifyingKey) -> Self {
+        Self::new(key)
+    }
+}
+
+/// The verification itself, given the odd multiples of the key.
+fn verify_with_odd(odd: &[ProjectivePoint; 8], prehash: &[u8; 32], sig: &Signature) -> Result<(), Error> {
+    let z = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(*prehash));
+    let (r, s) = sig.split_scalars();
+    let s_inv = *s.invert_vartime();
+    let u1 = z * s_inv;
+    let u2 = *r * s_inv;
+    let x = (mul_by_generator(&u1) + mul_odd_vartime(odd, &u2)).to_affine().x();
+    if *r == <Scalar as Reduce<U256>>::reduce_bytes(&x) {
+        Ok(())
+    } else {
+        Err(Error::new())
+    }
 }
 
 /// Verify an ECDSA P-256 signature over a 32-byte prehash.
@@ -109,18 +327,14 @@ pub fn mul_by_generator(k: &Scalar) -> ProjectivePoint {
 /// Low-`s` is not enforced, as there; callers that require it check it
 /// themselves.
 pub fn verify_prehash(key: &VerifyingKey, prehash: &[u8; 32], sig: &Signature) -> Result<(), Error> {
-    let z = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(*prehash));
-    let (r, s) = sig.split_scalars();
-    let s_inv = *s.invert_vartime();
-    let u1 = z * s_inv;
-    let u2 = *r * s_inv;
     let q = ProjectivePoint::from(*key.as_affine());
-    let x = (mul_by_generator(&u1) + q * u2).to_affine().x();
-    if *r == <Scalar as Reduce<U256>>::reduce_bytes(&x) {
-        Ok(())
-    } else {
-        Err(Error::new())
-    }
+    verify_with_odd(&odd_multiples(&q), prehash, sig)
+}
+
+/// [`verify_prehash`] under a [`PreparedKey`]: the same verdict and the same
+/// error for every input, without rebuilding the key's odd multiples.
+pub fn verify_prehash_prepared(key: &PreparedKey, prehash: &[u8; 32], sig: &Signature) -> Result<(), Error> {
+    verify_with_odd(&key.odd, prehash, sig)
 }
 
 #[cfg(test)]
@@ -153,29 +367,60 @@ mod tests {
         a.to_affine() == b.to_affine()
     }
 
+    /// ORs `d << (row * W)` into a 256-bit big-endian integer, dropping any
+    /// bits past bit 255.
+    fn put_digit(b: &mut [u8; 32], row: usize, d: usize) {
+        let bit = row * W;
+        let v = (d as u32) << (bit % 8);
+        for (i, byte) in v.to_le_bytes().iter().enumerate() {
+            if let Some(at) = (31 - bit / 8).checked_sub(i) {
+                b[at] |= byte;
+            }
+        }
+    }
+
+    #[test]
+    fn every_table_entry_is_its_multiple_of_g() {
+        let g = ProjectivePoint::GENERATOR;
+        let table = table();
+        assert_eq!(table.len(), ROWS * COLS);
+        let mut row_base = Scalar::ONE; // 64^row
+        for row in 0..ROWS {
+            for m in 1..=COLS {
+                let k = row_base * Scalar::from(m as u64);
+                assert!(same(table[row * COLS + m - 1], g * k), "row {row} magnitude {m}");
+            }
+            row_base *= Scalar::from(1u64 << W);
+        }
+    }
+
     #[test]
     fn the_table_is_g_times_the_scalar_for_every_digit_pattern() {
         let g = ProjectivePoint::GENERATOR;
-        // Every single digit in every row: exercises every table entry once.
+        // Every unsigned digit 0..=63 in every row, alone and with the row
+        // below holding 33 (signed -31, which carries one in). Between them
+        // they reach every signed digit -31..=32 in every row, the carry into
+        // a row of 63 (which leaves a zero digit and carries on), and the
+        // carry out of a negative digit into a zero row above.
         for row in 0..ROWS {
-            for d in 1..=COLS {
-                // d << (row * W), as a 256-bit big-endian integer.
-                let mut b = [0u8; 32];
-                let bit = row * W;
-                let v = (d as u32) << (bit % 8);
-                for (i, byte) in v.to_le_bytes().iter().enumerate() {
-                    if let Some(at) = (31 - bit / 8).checked_sub(i) {
-                        b[at] |= byte;
+            for d in 0..(1 << W) {
+                for below in [0usize, 33] {
+                    if (d == 0 && below == 0) || (row == 0 && below != 0) {
+                        continue;
                     }
+                    let mut b = [0u8; 32];
+                    put_digit(&mut b, row, d);
+                    if below != 0 {
+                        put_digit(&mut b, row - 1, below);
+                    }
+                    let k = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(b));
+                    assert!(same(mul_by_generator(&k), g * k), "row {row} digit {d} below {below}");
                 }
-                let k = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(b));
-                assert!(same(mul_by_generator(&k), g * k), "row {row} digit {d}");
             }
         }
         // The edges.
-        let n_minus_1 = -Scalar::ONE;
-        for k in [Scalar::ZERO, Scalar::ONE, Scalar::from(15u64), Scalar::from(16u64), n_minus_1] {
-            assert!(same(mul_by_generator(&k), g * k));
+        for k in edge_scalars() {
+            assert!(same(mul_by_generator(&k), g * k), "k = {k:?}");
         }
         assert_eq!(mul_by_generator(&Scalar::ZERO), ProjectivePoint::IDENTITY);
     }
@@ -188,12 +433,187 @@ mod tests {
             let k = rng.scalar();
             assert!(same(mul_by_generator(&k), g * k));
         }
-        // Dense patterns: every digit nonzero, and every digit 15.
+        // Dense patterns: every digit nonzero, every digit 63 (a carry through
+        // every row), and every digit 32 or 33 (the edge of the signed range).
         let all_f = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from([0xFFu8; 32]));
         let all_1 = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from([0x11u8; 32]));
-        for k in [all_f, all_1] {
+        let (mut b32, mut b33) = ([0u8; 32], [0u8; 32]);
+        for row in 0..ROWS {
+            put_digit(&mut b32, row, 32);
+            put_digit(&mut b33, row, 33);
+        }
+        let all_32 = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(b32));
+        let all_33 = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(b33));
+        for k in [all_f, all_1, all_32, all_33] {
             assert!(same(mul_by_generator(&k), g * k));
         }
+    }
+
+    /// Rebuild `k` from its width-5 digits and check the digit rules.
+    fn check_wnaf(k: &Scalar) {
+        let (naf, len) = wnaf5(k);
+        assert!(len == 0 || naf[len - 1] != 0, "top digit of {k:?} is zero");
+        assert!(naf[len..].iter().all(|&d| d == 0));
+        let mut last: Option<usize> = None;
+        let mut back = Scalar::ZERO;
+        for i in (0..len).rev() {
+            let d = naf[i];
+            back = back + back;
+            if d != 0 {
+                assert!(d % 2 != 0 && (-15..=15).contains(&d), "digit {d} at {i}");
+                if let Some(above) = last {
+                    assert!(above - i >= 5, "digits at {above} and {i} too close");
+                }
+                last = Some(i);
+                let m = Scalar::from(d.unsigned_abs() as u64);
+                back += if d > 0 { m } else { -m };
+            }
+        }
+        assert_eq!(back, *k);
+    }
+
+    /// Scalars whose digits hit the edges: powers of two, one less than a
+    /// power of two (long carries), the top of the range, and repeating bytes.
+    fn edge_scalars() -> Vec<Scalar> {
+        let mut out = Vec::new();
+        for v in 0..=70u64 {
+            out.push(Scalar::from(v));
+            out.push(-Scalar::from(v));
+        }
+        let mut pow = Scalar::ONE;
+        for _ in 0..256 {
+            out.push(pow);
+            out.push(pow - Scalar::ONE);
+            out.push(pow + Scalar::ONE);
+            pow = pow + pow;
+        }
+        for byte in [0x55u8, 0xAA, 0xFF, 0x11, 0x0F, 0xF0, 0x1F, 0x10, 0x8F, 0x7F, 0x80] {
+            out.push(<Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from([byte; 32])));
+        }
+        out
+    }
+
+    #[test]
+    fn wnaf_digits_rebuild_the_scalar() {
+        for k in edge_scalars() {
+            check_wnaf(&k);
+        }
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for _ in 0..5_000 {
+            check_wnaf(&rng.scalar());
+        }
+    }
+
+    #[test]
+    fn mul_vartime_is_the_point_times_the_scalar_for_digit_patterns() {
+        let mut rng = Rng(0xA076_1D64_78BD_642F);
+        let other = ProjectivePoint::GENERATOR * rng.scalar();
+        for p in [ProjectivePoint::GENERATOR, other] {
+            for k in edge_scalars() {
+                assert!(same(mul_vartime(&p, &k), p * k), "k = {k:?}");
+            }
+        }
+        // The identity times anything is the identity.
+        for k in edge_scalars().into_iter().take(20) {
+            assert_eq!(mul_vartime(&ProjectivePoint::IDENTITY, &k), ProjectivePoint::IDENTITY);
+        }
+        assert_eq!(mul_vartime(&other, &Scalar::ZERO), ProjectivePoint::IDENTITY);
+    }
+
+    #[test]
+    fn mul_vartime_is_the_point_times_the_scalar_for_random_points() {
+        let mut rng = Rng(0xE703_7ED1_A0B4_28DB);
+        for _ in 0..1_500 {
+            let p = mul_by_generator(&rng.scalar());
+            for _ in 0..2 {
+                let k = rng.scalar();
+                assert!(same(mul_vartime(&p, &k), p * k));
+            }
+        }
+    }
+
+    /// One prepared key reused for many signatures, good and bad, gives the
+    /// same verdict as preparing nothing, and as `p256`.
+    #[test]
+    fn a_reused_prepared_key_agrees_with_verify_prehash() {
+        let mut rng = Rng(0x8EBC_6AF0_9C88_C6E3);
+        for _ in 0..20 {
+            let sk = loop {
+                if let Ok(k) = SigningKey::from_bytes(&FieldBytes::from(rng.bytes32())) {
+                    break k;
+                }
+            };
+            let vk = *sk.verifying_key();
+            let prepared = PreparedKey::new(&vk);
+            for j in 0..10 {
+                let h = rng.bytes32();
+                let sig: Signature = sk.sign_prehash(&h).unwrap();
+                let mut bad = h;
+                bad[j] ^= 0x80;
+                for (msg, want) in [(h, true), (bad, false)] {
+                    assert_eq!(verify_prehash_prepared(&prepared, &msg, &sig).is_ok(), want);
+                    assert_eq!(verify_prehash(&vk, &msg, &sig).is_ok(), want);
+                    assert_eq!(vk.verify_prehash(&msg, &sig).is_ok(), want);
+                }
+            }
+        }
+    }
+
+    /// `PreparedKey::from_sec1_bytes` accepts exactly the keys
+    /// `VerifyingKey::from_sec1_bytes` does, and under each accepted key the
+    /// prepared verify, the plain one and `p256`'s give one verdict on a
+    /// low-s signature, its high-s twin, and a signature over another hash.
+    #[test]
+    fn prepared_keys_decode_and_verify_like_verifying_keys() {
+        fn send_sync<T: Send + Sync + Clone + 'static>() {}
+        send_sync::<PreparedKey>();
+        let mut rng = Rng(0x5851_F42D_4C95_7F2D);
+        let (mut accepted, mut refused) = (0u32, 0u32);
+        for _ in 0..40 {
+            let sk = loop {
+                if let Ok(k) = SigningKey::from_bytes(&FieldBytes::from(rng.bytes32())) {
+                    break k;
+                }
+            };
+            let vk = *sk.verifying_key();
+            let full = vk.to_encoded_point(false).as_bytes().to_vec();
+            let short = vk.to_encoded_point(true).as_bytes().to_vec();
+            let mut off = full.clone();
+            off[10] ^= 1; // (almost always) off the curve
+            let mut negated = short.clone();
+            negated[0] ^= 1; // the other parity: the negated point
+            let inputs = [full, short, off, negated, Vec::new(), vec![0u8], vec![4u8; 65], vec![2u8; 33]];
+            let h = rng.bytes32();
+            let sig: Signature = sk.sign_prehash(&h).unwrap();
+            let low = sig.normalize_s().unwrap_or(sig);
+            let (r, s) = low.split_scalars();
+            let high = Signature::from_scalars(*r, -*s).unwrap();
+            let mut h2 = h;
+            h2[0] ^= 1;
+            for bytes in &inputs {
+                let theirs = VerifyingKey::from_sec1_bytes(bytes);
+                let ours = PreparedKey::from_sec1_bytes(bytes);
+                assert_eq!(ours.is_ok(), theirs.is_ok(), "{bytes:02x?}");
+                let (Ok(prepared), Ok(key)) = (ours, theirs) else {
+                    continue;
+                };
+                assert!(*prepared.verifying_key() == key);
+                for (msg, sig) in [(&h, &low), (&h, &high), (&h2, &low)] {
+                    let want = key.verify_prehash(msg, sig).is_ok();
+                    assert_eq!(verify_prehash(&key, msg, sig).is_ok(), want);
+                    assert_eq!(verify_prehash_prepared(&prepared, msg, sig).is_ok(), want);
+                    if want {
+                        accepted += 1;
+                    } else {
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        // Each key accepts its low-s signature and the high-s twin, in both
+        // encodings; the negated key and the other hash are refused.
+        assert!(accepted >= 160, "accepted {accepted}");
+        assert!(refused >= 160, "refused {refused}");
     }
 
     /// Differential: this verifier and `p256`'s agree on every input --
@@ -207,6 +627,11 @@ mod tests {
             let theirs = key.verify_prehash(h, sig).is_ok();
             let ours = verify_prehash(key, h, sig).is_ok();
             assert_eq!(ours, theirs, "disagreement on {h:02x?}");
+            // The prepared path, freshly built and through `From`, agrees too.
+            let prepared = PreparedKey::new(key);
+            assert!(prepared.verifying_key() == key);
+            assert_eq!(verify_prehash_prepared(&prepared, h, sig).is_ok(), ours, "prepared disagrees on {h:02x?}");
+            assert_eq!(verify_prehash_prepared(&PreparedKey::from(key), h, sig).is_ok(), ours);
             if ours {
                 accepted += 1;
             } else {

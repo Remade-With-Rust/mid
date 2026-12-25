@@ -6,6 +6,8 @@
 
 #[path = "ir_common/mod.rs"]
 mod common;
+#[path = "ir_common/cg.rs"]
+mod cg;
 
 use common::{identity, Fnv, NOW, RP};
 use mid_verify::{verify_mid_response, VerifyConfig};
@@ -20,6 +22,9 @@ fn cfg(aud: &str, i: usize) -> VerifyConfig {
 }
 
 fn main() {
+    if std::env::var_os("IR_GEN").is_some() {
+        return; // nothing to make ahead: the fixtures are a pure function of seeds
+    }
     let ids: Vec<common::Identity> =
         (0..12).map(|i| identity(&format!("v{i}"), 1 + i % 4)).collect();
     let tokens: Vec<String> = ids
@@ -27,7 +32,14 @@ fn main() {
         .enumerate()
         .map(|(i, id)| id.mint(&id.signer(), &format!("nonce-{i:04}"), NOW - 30))
         .collect();
+    let line = ir_measured(&tokens);
+    println!("{line}");
+}
 
+/// The measured region (callgrind --toggle-collect=*ir_measured*): verification only.
+#[inline(never)]
+fn ir_measured(tokens: &[String]) -> String {
+    cg::on();
     let (mut ok, mut rejected, mut versions, mut hashes) = (0u64, 0u64, 0u64, 0u64);
     let mut fnv = Fnv::new();
     let mut record = |r: Result<mid_verify::VerifiedMid, mid_verify::VerifyError>| match r {
@@ -61,8 +73,6 @@ fn main() {
         record(verify_mid_response(&tampered, &cfg(RP, i)));
     }
     drop(record);
-    println!(
-        "mverify ok {ok} rejected {rejected} versions {versions} hashes {hashes} fnv {:016x}",
-        fnv.0
-    );
+    cg::off();
+    format!("ANCHOR mverify ok {ok} rejected {rejected} versions {versions} hashes {hashes} fnv {:016x}", fnv.0)
 }

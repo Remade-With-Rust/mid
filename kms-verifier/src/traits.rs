@@ -57,6 +57,40 @@ pub trait NonceStore: MaybeSendSync {
         nonce_bytes: &[u8; 32],
         now_secs: u64,
     ) -> Result<NonceEnvelope, VerifyError>;
+
+    /// [`Self::consume`] and the verifier's tamper check in one step: the
+    /// nonce is taken only when the stored envelope equals `presented`.
+    ///
+    /// A presented envelope that differs from the stored one is
+    /// [`VerifyError::MalformedEnvelope`], and the nonce stays where it is.
+    /// Otherwise anyone who learns a person's nonce bytes could spend them
+    /// by signing an altered envelope (their own DID, say) with any key the
+    /// registry knows, and the person's real sign-in would then fail.
+    ///
+    /// The errors and their order are those of `consume` followed by the
+    /// comparison: [`VerifyError::MalformedNonce`] (not 32 bytes),
+    /// `NonceNotFound`, `NonceExpired` (an expired nonce is still taken, as
+    /// `consume` takes it), then `MalformedEnvelope`.
+    ///
+    /// The default is those two steps as they were (consume, then compare),
+    /// so a store that does not override it still burns the nonce on a
+    /// mismatch. A store should override it with one atomic conditional take.
+    async fn consume_issued(
+        &self,
+        presented: &NonceEnvelope,
+        now_secs: u64,
+    ) -> Result<(), VerifyError> {
+        let nonce_bytes: [u8; 32] = presented
+            .nonce
+            .as_slice()
+            .try_into()
+            .map_err(|_| VerifyError::MalformedNonce)?;
+        let stored = self.consume(&nonce_bytes, now_secs).await?;
+        if stored != *presented {
+            return Err(VerifyError::MalformedEnvelope);
+        }
+        Ok(())
+    }
 }
 
 /// Resolves a `did:mata:...` to its current [`DidDocumentV2`].
@@ -73,6 +107,25 @@ pub trait DidResolver: MaybeSendSync {
     /// - [`VerifyError::DidNotFound`] — no row for this DID
     /// - [`VerifyError::StorageError`] — backend failure
     async fn resolve(&self, did: &str) -> Result<DidDocumentV2, VerifyError>;
+
+    /// The DID's current `roster_version` and the public key (SEC1 bytes) of
+    /// roster device `device_id`, `None` when that device is not in the
+    /// roster. This is all the [`Verifier`](crate::Verifier) reads from a
+    /// document, so a resolver that holds documents in memory can answer it
+    /// without cloning the whole roster.
+    ///
+    /// Same failure modes as [`Self::resolve`]. The default is `resolve`
+    /// then [`DidDocumentV2::find_entry`]; an override must answer exactly
+    /// that.
+    async fn resolve_signer(
+        &self,
+        did: &str,
+        device_id: &str,
+    ) -> Result<(u64, Option<Vec<u8>>), VerifyError> {
+        let doc = self.resolve(did).await?;
+        let pubkey = doc.find_entry(device_id).map(|e| e.pubkey.clone());
+        Ok((doc.roster_version, pubkey))
+    }
 }
 
 /// Wall clock — abstracted for deterministic tests.

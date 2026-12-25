@@ -201,6 +201,26 @@ async fn issue_rejects_unknown_purpose() {
     assert_eq!(err, VerifyError::UnknownPurpose);
 }
 
+/// A TTL over the 300 s cap is refused when a nonce is issued, as
+/// `with_nonce_ttl_secs` documents. At u64::MAX, `now + ttl` overflowed
+/// first ("attempt to add with overflow" where overflow is checked).
+#[tokio::test]
+async fn issue_refuses_an_oversized_ttl_without_overflowing() {
+    for ttl in [301, u64::MAX - 1_700_000_000, u64::MAX] {
+        let verifier = Verifier::new(
+            ISSUER,
+            AUDIENCE,
+            [PURPOSE.to_string()],
+            Arc::new(InMemoryNonceStore::new()),
+            Arc::new(InMemoryDidResolver::new()),
+        )
+        .with_clock(FakeClock::new(1_700_000_000))
+        .with_nonce_ttl_secs(ttl);
+        let err = verifier.issue_nonce(TEST_DID, PURPOSE).await.unwrap_err();
+        assert_eq!(err, VerifyError::InvalidTimestamps, "ttl {ttl}");
+    }
+}
+
 // ── Replay defense ──────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -341,6 +361,84 @@ async fn tampered_envelope_with_valid_signature_fails() {
         .await
         .unwrap_err();
     assert_eq!(err, VerifyError::MalformedEnvelope);
+}
+
+/// Someone who learns another person's nonce bytes signs an envelope that
+/// carries them, under their own DID and their own rostered device. Every
+/// check before the store passes (audience, purpose, issuer, their roster,
+/// their signature), and the store finds the envelope is not the one the
+/// nonce was issued as. That is refused, and the nonce must stay for the
+/// person it was issued to. Before, the nonce was taken first and the
+/// person's own sign-in then failed NonceNotFound.
+#[tokio::test]
+async fn an_altered_envelope_does_not_burn_the_nonce() {
+    const OTHER_DID: &str = "did:mata:23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let h = make_harness_with_purposes([
+        "get_accounts".into(),
+        "exchange_public_token".into(),
+    ])
+    .await;
+    let other_key = SigningKey::random(&mut OsRng);
+    h.resolver
+        .upsert(DidDocumentV2 {
+            did: OTHER_DID.into(),
+            roster_version: 1,
+            roster: vec![RosterEntry {
+                device_id: "dev-other".into(),
+                pubkey: other_key
+                    .verifying_key()
+                    .to_encoded_point(false)
+                    .as_bytes()
+                    .to_vec(),
+                added_at: 1_699_000_000,
+                label: "Someone else's laptop".into(),
+            }],
+            updated_at: 1_699_000_000,
+        })
+        .await;
+
+    let issued = h.verifier.issue_nonce(TEST_DID, "get_accounts").await.unwrap();
+
+    // Their DID on the person's nonce bytes, signed by their own device.
+    let mut theirs = issued.clone();
+    theirs.did = OTHER_DID.into();
+    let forged = sign(&theirs, &other_key, "dev-other");
+    let err = h.verifier.verify(&forged, "get_accounts").await.unwrap_err();
+    assert_eq!(err, VerifyError::MalformedEnvelope);
+
+    // The person's own device, on the person's DID, with another purpose.
+    let mut other_purpose = issued.clone();
+    other_purpose.purpose = "exchange_public_token".into();
+    let tampered = sign(&other_purpose, &h.signing_key, &h.device_id);
+    let err = h
+        .verifier
+        .verify(&tampered, "exchange_public_token")
+        .await
+        .unwrap_err();
+    assert_eq!(err, VerifyError::MalformedEnvelope);
+
+    // The envelope as issued still verifies, once.
+    let good = sign(&issued, &h.signing_key, &h.device_id);
+    h.verifier.verify(&good, "get_accounts").await.unwrap();
+    let err = h.verifier.verify(&good, "get_accounts").await.unwrap_err();
+    assert_eq!(err, VerifyError::NonceNotFound);
+}
+
+/// An expired nonce is refused NonceExpired and taken, whether or not the
+/// presented envelope matches it: the order of errors is unchanged.
+#[tokio::test]
+async fn an_expired_nonce_is_expired_before_it_is_compared() {
+    let h = make_harness().await;
+    let issued = h.verifier.issue_nonce(TEST_DID, PURPOSE).await.unwrap();
+    h.clock.advance(31);
+    let mut altered = issued.clone();
+    altered.issued_at += 1;
+    let forged = sign(&altered, &h.signing_key, &h.device_id);
+    let err = h.verifier.verify(&forged, PURPOSE).await.unwrap_err();
+    assert_eq!(err, VerifyError::NonceExpired);
+    let good = sign(&issued, &h.signing_key, &h.device_id);
+    let err = h.verifier.verify(&good, PURPOSE).await.unwrap_err();
+    assert_eq!(err, VerifyError::NonceNotFound);
 }
 
 // ── Signature failure modes ─────────────────────────────────────────────────

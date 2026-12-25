@@ -55,6 +55,7 @@ mod anchor;
 mod auth;
 mod error;
 mod nonce;
+mod proofs;
 mod session;
 
 #[cfg(feature = "redb-store")]
@@ -70,11 +71,17 @@ mod tests;
 #[cfg(test)]
 mod tests_roster_lifecycle;
 
-pub use anchor::{check_against_anchor, AnchorStore, InMemoryAnchorStore, PresentedRoster};
+pub use anchor::{
+    check_against_anchor, check_pq_against_anchor, next_pq_anchor, AnchorStore,
+    InMemoryAnchorStore, PqAnchor, PqBound, PresentedRoster, DEFAULT_MAX_ANCHORED_DIDS,
+};
 pub use auth::{peek_nonce, Authenticator};
 pub use error::RpError;
 pub use nonce::{InMemoryNonceStore, NonceStore, DEFAULT_MAX_LIVE_NONCES, DEFAULT_NONCE_TTL_SECS};
-pub use session::{verify, RpSession, VerifyParams};
+pub use session::{verify, verify_pq, RpSession, VerifyParams};
+pub use proofs::{complete_pq_proofs, PqProofSource};
+#[cfg(feature = "registry-proofs")]
+pub use proofs::RegistryProofSource;
 
 #[cfg(feature = "redb-store")]
 pub use store_redb::RedbStore;
@@ -84,4 +91,4 @@ pub use routes::{MidRp, MidRpConfig};
 
 // The mID vocabulary callers need, re-exported so an RP depends only on
 // this crate.
-pub use mid_verify::{ClaimValue, VerifyError};
+pub use mid_verify::{ClaimValue, PqRosterProofs, PqRosterStatus, VerifyError};

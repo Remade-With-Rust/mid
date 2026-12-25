@@ -1,6 +1,6 @@
 [package]
 name = "kms-verifier"
-version = "0.2.2"
+version = "0.3.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
 edition = "2021"
@@ -11,7 +11,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 # Shared envelope types — every other kms-* crate depends on this.
-kms-types = { path = "../kms-types", version = "0.2.0" }
+kms-types = { path = "../kms-types", version = "0.3.0" }
 
 # ECDSA P-256 signature verification. Same primitive used by `mata-identity`
 # for M5 device signing keys — the verifier accepts the keys the existing
@@ -23,9 +23,12 @@ kms-types = { path = "../kms-types", version = "0.2.0" }
 # - prehash verify (`PrehashVerifier` trait) is in the default ecdsa surface.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 # ECDSA verification with a precomputed generator table (verify only; see the crate).
-mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.0" }
+mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.1" }
 # did:mata:<base58(compressed pubkey)> — the key ↔ DID binding for genesis.
 bs58 = "0.5"
+# Roster v2 (ADR 0017 §5): the verify-only ML-DSA-87 + P-384 pair and SLH-DSA
+# checks, byte-compatible with mata-pqc. One implementation for mID and KMS.
+mid-verify = { path = "../mid-verify", version = "0.4.0" }
 
 # Async traits (NonceStore, DidResolver) — the verifier is consumed from
 # axum handlers in kms-banking-proxy.

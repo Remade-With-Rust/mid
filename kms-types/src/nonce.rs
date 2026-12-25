@@ -1,5 +1,6 @@
 //! [`NonceEnvelope`] — issued by the verifier, signed by the client.
 
+use crate::roster::MAX_PREFIXED_LEN;
 use crate::{b64, did, VerifyError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -110,6 +111,14 @@ impl NonceEnvelope {
         if self.expires_at - self.issued_at > Self::MAX_TTL_SECS {
             return Err(VerifyError::InvalidTimestamps);
         }
+        // Every field the signed bytes length-prefix must fit its two-byte
+        // prefix, or two envelopes could share a digest (see
+        // MAX_PREFIXED_LEN). The nonce and DID are already short; these
+        // three are service names a few bytes long.
+        let too_long = |s: &str| s.len() > MAX_PREFIXED_LEN;
+        if too_long(&self.audience) || too_long(&self.purpose) || too_long(&self.issuer) {
+            return Err(VerifyError::MalformedEnvelope);
+        }
         Ok(())
     }
 }
@@ -192,6 +201,27 @@ mod tests {
         let mut e = sample();
         e.expires_at = e.issued_at + NonceEnvelope::MAX_TTL_SECS + 1;
         assert_eq!(e.validate(), Err(VerifyError::InvalidTimestamps));
+    }
+
+    /// audience, purpose and issuer may be 65,535 bytes (their prefix's
+    /// limit) and no more; past it the prefix wraps and the signed bytes no
+    /// longer name one envelope. They validated at any length before.
+    #[test]
+    fn rejects_a_field_longer_than_its_length_prefix() {
+        let long = "a".repeat(MAX_PREFIXED_LEN + 1);
+        let longest = "a".repeat(MAX_PREFIXED_LEN);
+        for field in 0..3 {
+            let set = |e: &mut NonceEnvelope, v: &str| match field {
+                0 => e.audience = v.into(),
+                1 => e.purpose = v.into(),
+                _ => e.issuer = v.into(),
+            };
+            let mut e = sample();
+            set(&mut e, &longest);
+            assert_eq!(e.validate(), Ok(()), "field {field}");
+            set(&mut e, &long);
+            assert_eq!(e.validate(), Err(VerifyError::MalformedEnvelope), "field {field}");
+        }
     }
 
     #[test]
