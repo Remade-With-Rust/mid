@@ -32,7 +32,7 @@ against it: free, forever. The crates depend on nothing proprietary.
 
 ```toml
 [dependencies]
-mid-signin = { version = "0.1", features = ["routes", "redb-store"] }
+mid-signin = { version = "0.4", features = ["routes", "redb-store"] }
 ```
 
 ```rust,ignore
@@ -59,7 +59,7 @@ included. See the crate README for custom-database trait impls and session-cooki
 
 ```toml
 [dependencies]
-mid-verify = "0.1"
+mid-verify = "0.4"
 ```
 
 ```rust
