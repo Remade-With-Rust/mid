@@ -40,7 +40,7 @@
 //! key, so a future vault-key **rotation** can carry the DID forward by
 //! re-wrapping it. Derive when absent; never mint randomly again.
 
-use p256::ecdsa::{SigningKey, VerifyingKey};
+use p256::ecdsa::VerifyingKey;
 
 use crate::{derive_subordinate_key, IdentityError};
 
@@ -92,9 +92,7 @@ pub fn derive_root_identity(vault_key: &[u8]) -> Result<RootIdentity, IdentityEr
         ));
     }
     let scalar = derive_subordinate_key(vault_key, PURPOSE_ROOT_SIGNING);
-    let sk =
-        SigningKey::from_bytes((&scalar).into()).map_err(|_| IdentityError::InvalidPrivateKey)?;
-    let vk = sk.verifying_key();
+    let (_secret, vk) = crate::secret_scalar_and_key(&scalar)?;
     // The DID and the multibase share one body: base58 of the compressed key
     // (as `did_from_verifying_key` and `multibase_from_verifying_key` build
     // them). Encoded once; the frozen vector pins both.
@@ -116,6 +114,10 @@ pub fn did_from_public_key_sec1(public_key_sec1: &[u8]) -> Result<String, Identi
     Ok(did_from_verifying_key(&vk))
 }
 
+/// The longest base58 text of any 33 bytes: 33 leading zero bytes are 33
+/// characters, and a 33-byte number below 256^33 < 58^46 is at most 46.
+const MAX_KEY_DID_BASE58: usize = 46;
+
 /// The public key a key-derived `did:mata:<base58btc(compressed key)>` names,
 /// as SEC1 uncompressed (65 bytes), the inverse of [`did_from_public_key_sec1`].
 /// What a verifier with nothing but the DID uses: an owner ticket on an
@@ -124,11 +126,32 @@ pub fn did_from_public_key_sec1(public_key_sec1: &[u8]) -> Result<String, Identi
 /// other prefix, base58 that is not a 33-byte compressed point, or a point off
 /// the curve.
 pub fn public_key_sec1_from_did(did: &str) -> Result<Vec<u8>, IdentityError> {
+    // An error names the DID only when it is short enough to be one: a
+    // megabyte sent as a "DID" is refused with its length, not copied into
+    // the error (and from there into logs and replies).
+    let shown = |did: &str| {
+        if did.len() <= "did:mata:".len() + MAX_KEY_DID_BASE58 {
+            format!("{did:?}")
+        } else {
+            format!("({} bytes)", did.len())
+        }
+    };
     let Some(suffix) = did.strip_prefix("did:mata:") else {
-        return Err(IdentityError::InvalidSec1(format!("not a did:mata DID: {did:?}")));
+        return Err(IdentityError::InvalidSec1(format!("not a did:mata DID: {}", shown(did))));
     };
     if suffix.is_empty() || suffix.contains(':') {
-        return Err(IdentityError::InvalidSec1(format!("not a key-derived DID: {did:?}")));
+        return Err(IdentityError::InvalidSec1(format!("not a key-derived DID: {}", shown(did))));
+    }
+    // Base58 decoding costs time quadratic in its length, and every DID that
+    // names a key is short: any 33 bytes are at most `MAX_KEY_DID_BASE58`
+    // characters. A longer suffix (one sent to stall a verifier, say) can only
+    // decode to the wrong length, so it is refused before it is decoded, and
+    // without echoing it.
+    if suffix.len() > MAX_KEY_DID_BASE58 {
+        return Err(IdentityError::InvalidSec1(format!(
+            "not a key-derived DID ({} base58 characters, a compressed key is at most {MAX_KEY_DID_BASE58})",
+            suffix.len()
+        )));
     }
     let bytes = bs58::decode(suffix)
         .into_vec()
@@ -207,6 +230,31 @@ mod tests {
             other_form.as_str(),
         ] {
             assert!(matches!(public_key_sec1_from_did(bad), Err(IdentityError::InvalidSec1(_))), "{bad}");
+        }
+    }
+
+    /// A megabyte of valid base58 is refused at once (it used to be decoded
+    /// first, in time quadratic in its length), and every length a 33-byte
+    /// value can take still decodes.
+    #[test]
+    fn an_overlong_did_is_refused_before_it_is_decoded() {
+        let huge = format!("did:mata:{}", "2".repeat(1_000_000));
+        let started = std::time::Instant::now();
+        let err = public_key_sec1_from_did(&huge).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "took {:?}", started.elapsed());
+        assert!(matches!(&err, IdentityError::InvalidSec1(m) if m.len() < 200), "{err:?}");
+        let just_over = format!("did:mata:{}", "2".repeat(MAX_KEY_DID_BASE58 + 1));
+        assert!(public_key_sec1_from_did(&just_over).is_err());
+        // The bound is no tighter than base58 itself: the longest 33-byte text
+        // fits, and the shortest (all zero bytes) too.
+        assert_eq!(bs58::encode([0xFFu8; 33]).into_string().len(), MAX_KEY_DID_BASE58);
+        assert!(bs58::encode([0u8; 33]).into_string().len() <= MAX_KEY_DID_BASE58);
+        // A real key-derived DID, which is at most 45 characters, still decodes.
+        for seed in 1u8..=40 {
+            let (_, pk) = crate::keypair_from_scalar_bytes(&[seed; 32]).unwrap();
+            let did = did_from_public_key_sec1(&pk).unwrap();
+            assert!(did.len() - "did:mata:".len() <= MAX_KEY_DID_BASE58);
+            assert_eq!(public_key_sec1_from_did(&did).unwrap(), pk);
         }
     }
     use crate::{derive_entity_identity, keypair_from_scalar_bytes, PURPOSE_ENCRYPTION};

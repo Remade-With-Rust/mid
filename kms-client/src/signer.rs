@@ -4,7 +4,6 @@
 //! signing key actually resides). This crate ships only the trait and a
 //! plain-software implementation usable as a test helper or bootstrap.
 
-use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 
 /// The abstract capability `kms-client` needs from a device's signing key.
@@ -82,10 +81,12 @@ impl DeviceSigner for InMemoryDeviceSigner {
     }
 
     fn sign_prehash(&self, prehash: &[u8; 32]) -> [u8; 64] {
-        let raw: Signature = self
-            .signing_key
-            .sign_prehash(prehash)
-            .expect("sign_prehash with 32-byte input cannot fail for a valid key");
+        // `SigningKey::sign_prehash`, byte for byte (RFC 6979 nonce, same
+        // r and s), with the nonce's k*G formed by mata-ecdsa's constant-time
+        // fixed-base table instead of p256's generic multiplication.
+        let raw: Signature =
+            mata_ecdsa::fixed_base::sign_prehash_rfc6979(self.signing_key.as_nonzero_scalar(), prehash)
+                .expect("sign_prehash with 32-byte input cannot fail for a valid key");
         // Canonicalize to low-s — the verifier rejects high-s as a
         // malleability defense.
         let normalized = raw.normalize_s().unwrap_or(raw);
@@ -93,5 +94,54 @@ impl DeviceSigner for InMemoryDeviceSigner {
         let mut out = [0u8; 64];
         out.copy_from_slice(bytes.as_slice());
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p256::ecdsa::signature::hazmat::PrehashSigner;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn bytes32(&mut self) -> [u8; 32] {
+            let mut b = [0u8; 32];
+            for chunk in b.chunks_mut(8) {
+                chunk.copy_from_slice(&self.next().to_le_bytes());
+            }
+            b
+        }
+    }
+
+    /// The signer's old body: p256's `sign_prehash`, then low-s.
+    fn reference(key: &SigningKey, prehash: &[u8; 32]) -> [u8; 64] {
+        let raw: Signature = key.sign_prehash(prehash).unwrap();
+        let normalized = raw.normalize_s().unwrap_or(raw);
+        let mut out = [0u8; 64];
+        out.copy_from_slice(normalized.to_bytes().as_slice());
+        out
+    }
+
+    #[test]
+    fn signatures_are_byte_identical_to_p256_then_low_s() {
+        let mut rng = Rng(0x6b6d_735f_7633_0001);
+        let mut signed = 0;
+        for i in 0..1500 {
+            let Ok(key) = SigningKey::from_bytes((&rng.bytes32()).into()) else {
+                continue;
+            };
+            let signer = InMemoryDeviceSigner::new(format!("dev-{i}"), key.clone());
+            for prehash in [rng.bytes32(), [0u8; 32], [0xff; 32]] {
+                assert_eq!(signer.sign_prehash(&prehash), reference(&key, &prehash), "key {i}");
+                signed += 1;
+            }
+        }
+        assert!(signed > 4000);
     }
 }

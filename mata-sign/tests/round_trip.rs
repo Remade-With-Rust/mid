@@ -353,6 +353,60 @@ fn device_add_chain_bumps_version_and_verifies() {
     assert!(v.matches_content(b"signed from my phone"));
 }
 
+/// The head-roster check with a roster chain: the head is the chain's last
+/// entry, and a snapshot whose current method keeps the rostered id `#phone`
+/// but carries another key (signed with that key, so the signer matches the
+/// snapshot) is refused at sign time, as `verify_statement` would refuse it.
+#[test]
+fn a_rostered_id_with_another_key_fails_at_sign_time_after_a_device_add() {
+    let genesis_key = make_signing_key("alice");
+    let did = did_from_pubkey(genesis_key.verifying_key());
+    let phone_key = make_signing_key("alice-phone");
+    let mallory_key = make_signing_key("mallory");
+    let vm = |kid: &str, key: &SigningKey| VerificationMethod {
+        id: format!("{did}#{kid}"),
+        vm_type: "EcdsaSecp256r1VerificationKey2019".into(),
+        controller: did.clone(),
+        public_key_multibase: multibase_from_pubkey(key.verifying_key()),
+    };
+    let mut genesis = EmbeddedGenesisRoster {
+        version: 1,
+        did: did.clone(),
+        verification_methods: vec![vm("laptop", &genesis_key)],
+        signed_at: 1_700_000_000,
+        self_signed_by_genesis_key: String::new(),
+    };
+    genesis.self_signed_by_genesis_key = sign_genesis(&genesis, &genesis_key);
+    let mut entry = EmbeddedRosterChainEntry {
+        version: 2,
+        did: did.clone(),
+        verification_methods: vec![vm("laptop", &genesis_key), vm("phone", &phone_key)],
+        signed_at: 1_700_000_100,
+        signed_by_signer_in_prior_roster: String::new(),
+        signer_kid: "laptop".into(),
+    };
+    entry.signed_by_signer_in_prior_roster = sign_chain_entry(&entry, &genesis_key);
+    let snapshot_with = |key: &SigningKey| IdentitySnapshot {
+        did: did.clone(),
+        genesis_roster: genesis.clone(),
+        roster_chain: vec![entry.clone()],
+        current_verification_method: EmbeddedVerificationMethod {
+            id: format!("{did}#phone"),
+            vm_type: "EcdsaSecp256r1VerificationKey2019".into(),
+            controller: did.clone(),
+            public_key_multibase: multibase_from_pubkey(key.verifying_key()),
+        },
+        approved_claims: BTreeMap::new(),
+    };
+    let input = StatementInput::bytes(b"x", "text/plain");
+    let err = sign_statement(&input, &snapshot_with(&mallory_key), &InMemoryDeviceSigner::new("phone", mallory_key.clone()), 1_716_700_000)
+        .unwrap_err();
+    assert!(matches!(err, mata_sign::SignError::InconsistentSnapshot(_)), "got {err:?}");
+    // The real phone key still signs, and its token verifies.
+    let token = sign_statement(&input, &snapshot_with(&phone_key), &InMemoryDeviceSigner::new("phone", phone_key.clone()), 1_716_700_000).unwrap();
+    verify_statement(&token, &opts(1_716_700_100)).unwrap();
+}
+
 #[test]
 fn sign_single_device_round_trips_without_a_prebuilt_snapshot() {
     // The derived/service-identity path: only a key + its DID, no roster on
@@ -404,6 +458,35 @@ fn signer_not_in_head_roster_fails_at_sign_time() {
     )
     .unwrap_err();
     assert!(matches!(err, mata_sign::SignError::InconsistentSnapshot(_)), "got {err:?}");
+}
+
+/// A rostered id carrying another key, type or controller than the roster's
+/// method is refused at sign time, as every verifier refuses the token it
+/// would make (`CurrentVmNotInHeadRoster`). It used to be signed: the check
+/// compared ids only.
+#[test]
+fn a_rostered_id_with_another_key_or_type_fails_at_sign_time() {
+    let other_key = make_signing_key("mallory");
+    for field in 0..3 {
+        let (mut snapshot, signer, did) = genesis_identity("alice", "laptop");
+        match field {
+            0 => snapshot.current_verification_method.public_key_multibase = multibase_from_pubkey(other_key.verifying_key()),
+            1 => snapshot.current_verification_method.vm_type = "JsonWebKey2020".into(),
+            // The controller is checked first, against the DID; change both so
+            // the roster comparison is what refuses it.
+            _ => {
+                snapshot.current_verification_method.controller = format!("{did}x");
+                snapshot.did = format!("{did}x");
+            }
+        }
+        let err = sign_statement(&StatementInput::bytes(b"x", "text/plain"), &snapshot, &signer, 1_716_700_000)
+            .unwrap_err();
+        assert!(matches!(err, mata_sign::SignError::InconsistentSnapshot(_)), "field {field}: got {err:?}");
+    }
+    // The untouched snapshot still signs, and its token verifies.
+    let (snapshot, signer, _) = genesis_identity("alice", "laptop");
+    let token = sign_statement(&StatementInput::bytes(b"x", "text/plain"), &snapshot, &signer, 1_716_700_000).unwrap();
+    verify_statement(&token, &opts(1_716_700_100)).unwrap();
 }
 
 // ─── S1 platform binding (docs/iamhuman/s1-platform-binding.md) ──────────────

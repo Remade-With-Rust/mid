@@ -1,6 +1,6 @@
 [package]
 name = "mata-sign"
-version = "0.3.0"
+version = "0.3.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
 edition = "2021"
@@ -24,7 +24,7 @@ mid-issuer = { path = "../mid-issuer", version = "0.4.0" }
 mid-verify = { path = "../mid-verify", version = "0.4.0" }
 # Checking a fresh genesis self-signature before it is remembered (see
 # `genesis_self_signature`).
-mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.1" }
+mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.2" }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 
 # JSON serialization of the signed-statement payload (the JWS second segment).

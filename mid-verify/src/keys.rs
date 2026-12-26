@@ -106,8 +106,9 @@ pub(crate) fn point_for_did(bytes: &[u8; 33], did: &str) -> Result<Arc<PreparedK
 /// precomputation too. `PreparedKey::from_sec1_bytes` accepts exactly the
 /// keys `VerifyingKey::from_sec1_bytes` does. Memory: an entry is the 33
 /// bytes and a pointer in the map plus about 860 bytes behind the `Arc`
-/// (the prepared key, about 840, and the counts), so the cap holds about
-/// 3.7 MB at most.
+/// (the prepared key, about 840, and the counts), and once the key has
+/// verified a signature another 768 bytes for the upper half of its table
+/// (`2^128 Q` and its odd multiples), so the cap holds about 6.9 MB at most.
 fn decoded_point(bytes: &[u8; 33]) -> Option<Arc<PreparedKey>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};

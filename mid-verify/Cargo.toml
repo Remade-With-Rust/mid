@@ -25,7 +25,7 @@ mid-issuer = { path = "../mid-issuer", version = "0.4.0" }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 # ECDSA verification with a precomputed generator table (verify only; see the crate).
 # `p384`: the same for the P-384 half of the post-quantum pair signatures.
-mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.1", features = ["p384"] }
+mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.2", features = ["p384"] }
 
 # SHA-256 prehash for ECDSA verification. Pure Rust, wasm-compatible.
 sha2 = "0.10"

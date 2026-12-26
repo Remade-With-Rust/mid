@@ -16,7 +16,6 @@
 //! delegation adds *additional* signed control statements; it must never
 //! require re-deriving the entity key or re-issuing the v1 proof.
 
-use p256::ecdsa::SigningKey;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -43,7 +42,7 @@ pub const ENTITY_PROOF_VERSION: u32 = 3;
 /// The HKDF purpose label for a holding's entity key. Versioned by the
 /// `MATA-PKI-v1/` salt inside [`derive_subordinate_key`]; domain-separated from
 /// `business-banking/{id}` and `#encryption` so the keys never collide.
-fn entity_purpose(holding_id: &str) -> String {
+pub(crate) fn entity_purpose(holding_id: &str) -> String {
     format!("entity/{holding_id}")
 }
 
@@ -69,13 +68,21 @@ pub struct EntityIdentity {
 
 /// Derive the entity identity for a holding. Deterministic ⇒ reproducible on
 /// any paired device that can decrypt the vault key, with no handshake.
+///
+/// An empty vault key is refused, as [`crate::derive_root_identity`] and
+/// [`crate::derive_home_key`] refuse it: the key would otherwise depend on the
+/// holding id alone, which is public, so anyone could sign as the company.
 pub fn derive_entity_identity(
     vault_key: &[u8],
     holding_id: &str,
 ) -> Result<EntityIdentity, IdentityError> {
+    if vault_key.is_empty() {
+        return Err(IdentityError::KeyGenFailed(
+            "cannot derive an entity identity from an empty vault key".to_string(),
+        ));
+    }
     let seed = derive_subordinate_key(vault_key, &entity_purpose(holding_id));
-    let sk = SigningKey::from_bytes((&seed).into()).map_err(|_| IdentityError::InvalidPrivateKey)?;
-    let vk = sk.verifying_key();
+    let (_scalar, vk) = crate::secret_scalar_and_key(&seed)?;
     let entity_did = format!(
         "did:mata:{}",
         bs58::encode(vk.to_encoded_point(true).as_bytes()).into_string()
@@ -243,6 +250,16 @@ mod tests {
     use crate::keypair_from_scalar_bytes;
 
     const VAULT: &[u8] = &[42u8; 32];
+
+    /// An empty vault key would make the company key a function of its public
+    /// holding id alone; it is refused, and any non-empty key still derives.
+    #[test]
+    fn an_empty_vault_key_derives_no_entity() {
+        assert!(matches!(derive_entity_identity(&[], "h-1"), Err(IdentityError::KeyGenFailed(_))));
+        assert!(matches!(derive_entity_identity(b"", ""), Err(IdentityError::KeyGenFailed(_))));
+        assert!(derive_entity_identity(&[0u8], "h-1").is_ok());
+        assert!(derive_entity_identity(VAULT, "h-1").is_ok());
+    }
 
     /// A deterministic stand-in for the personal `#root` keypair.
     fn root_keypair() -> (Vec<u8>, Vec<u8>) {

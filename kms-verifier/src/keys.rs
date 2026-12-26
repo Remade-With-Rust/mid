@@ -18,8 +18,9 @@
 //! `PreparedKey::from_sec1_bytes` accepts exactly the keys
 //! `VerifyingKey::from_sec1_bytes` does. Memory: an entry is the 66-byte slot
 //! and a pointer in the map plus about 860 bytes behind the `Arc` (the
-//! prepared key, about 840, and the counts), so the cap holds about 3.9 MB
-//! at most.
+//! prepared key, about 840, and the counts), and once the key has verified
+//! a signature another 768 bytes for the upper half of its table, so the cap
+//! holds about 7.1 MB at most.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};

@@ -1,6 +1,6 @@
 [package]
 name = "kms-client"
-version = "0.3.0"
+version = "0.3.1"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
@@ -17,6 +17,9 @@ kms-types = { path = "../kms-types", version = "0.3.0" }
 # ECDSA P-256 — same primitive as kms-verifier and the existing M5 keys
 # managed by `mata-identity` / `mata-sync`.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# Signing's nonce multiple k*G through mata-ecdsa's constant-time fixed-base
+# table (`fixed_base::sign_prehash_rfc6979`): p256's signatures, byte for byte.
+mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.2" }
 
 # HTTP client. wasm32-target requests are routed through the browser's fetch
 # API automatically; native targets use rustls. Defaults disabled so we

@@ -1,4 +1,8 @@
-//! **ECDSA P-256 verification with a precomputed generator table.**
+//! **ECDSA P-256 verification with a precomputed generator table**, and, in
+//! the separate [`fixed_base`] module, constant-time multiplication of the
+//! generator by a SECRET scalar (signing, key derivation, HPKE ephemeral
+//! keys). The verify tables below are for public inputs only; never pass a
+//! secret to them.
 //!
 //! Verifying an ECDSA signature computes `u1·G + u2·Q`, where `G` is the
 //! curve's fixed generator and `Q` the signer's public key. `p256` 0.13 forms
@@ -34,11 +38,24 @@
 //! timing reveals nothing an observer did not already hold. **Signing is
 //! different**: there the generator is multiplied by the secret per-signature
 //! nonce, and a table read that varies with the scalar would leak the nonce
-//! and, from enough signatures, the key. This crate has no signing entry
-//! point, and neither [`mul_by_generator`] nor [`mul_vartime`] may ever be
-//! used with a secret scalar.
+//! and, from enough signatures, the key. Neither [`mul_by_generator`] nor
+//! [`mul_vartime`] may ever be used with a secret scalar.
+//!
+//! # Secret scalars: [`fixed_base`]
+//!
+//! Signing, key derivation and ephemeral keys multiply the generator by a
+//! **secret** scalar. They use the separate [`fixed_base`] module: a
+//! constant-time fixed-window multiplication ([`fixed_base::mul_generator`])
+//! whose table is read in full for every window and accumulated with complete
+//! formulas, with no branch, index or early exit that depends on the scalar,
+//! and RFC 6979 signing on it ([`fixed_base::sign_prehash_rfc6979`]) that
+//! returns exactly p256's signatures. It shares nothing with the verify tables
+//! above.
 
 #![forbid(unsafe_code)]
+
+/// Constant-time generator multiplication and ECDSA signing for SECRET scalars.
+pub mod fixed_base;
 
 /// ECDSA P-384 verification on the same plan (behind the `p384` feature).
 #[cfg(feature = "p384")]
@@ -159,8 +176,13 @@ fn shr(limbs: &mut [u64; 5], n: u32) {
 /// least five positions apart. Also returns one past the highest nonzero
 /// digit (0 when `k` is zero), so the top digit is always nonzero.
 fn wnaf5(k: &Scalar) -> ([i8; NAF_LEN], usize) {
+    wnaf5_limbs(scalar_limbs(k))
+}
+
+/// `k` as little-endian 64-bit limbs, with a fifth, zero limb to take the
+/// carry a negative digit can push past bit 255.
+fn scalar_limbs(k: &Scalar) -> [u64; 5] {
     let bytes: [u8; 32] = k.to_repr().into(); // big-endian
-    // A fifth limb takes the carry a negative digit can push past bit 255.
     let mut limbs = [0u64; 5];
     for (i, limb) in limbs.iter_mut().take(4).enumerate() {
         let at = 32 - 8 * (i + 1);
@@ -168,6 +190,12 @@ fn wnaf5(k: &Scalar) -> ([i8; NAF_LEN], usize) {
         word.copy_from_slice(&bytes[at..at + 8]);
         *limb = u64::from_be_bytes(word);
     }
+    limbs
+}
+
+/// [`wnaf5`] of the integer in `limbs` (little-endian, below 2^256 so the
+/// fifth limb has room for the final carry).
+fn wnaf5_limbs(mut limbs: [u64; 5]) -> ([i8; NAF_LEN], usize) {
     let mut naf = [0i8; NAF_LEN];
     let mut len = 0;
     // `limbs` holds what is left to recode, shifted down by `bit`.
@@ -262,29 +290,89 @@ pub fn mul_vartime(p: &ProjectivePoint, k: &Scalar) -> ProjectivePoint {
     mul_odd_vartime(&odd_multiples(p), k)
 }
 
+/// Bits in the low half of a split scalar (see [`mul_split_vartime`]).
+const SPLIT: u32 = 128;
+
+/// `2^128 · P`: 128 doublings.
+fn shift_split(p: &ProjectivePoint) -> ProjectivePoint {
+    let mut q = *p;
+    for _ in 0..SPLIT {
+        q = q.double();
+    }
+    q
+}
+
+/// `k · P`, given the odd multiples of `P` (`lo`) and of `2^128 · P` (`hi`).
+///
+/// `k = a + 2^128 · b` with `a, b < 2^128`, so `k · P = a · P + b · (2^128 · P)`.
+/// The two halves are written in width-5 digits each (at most 129 positions)
+/// and walked from the top together, sharing one doubling per position: about
+/// 128 doublings in place of the 256 [`mul_odd_vartime`] makes, and the same
+/// number of additions. The sum is the same point, so the verdict built on it
+/// is the same.
+///
+/// **Variable time in `k`. For public scalars only** (see the module docs).
+fn mul_split_vartime(lo: &[ProjectivePoint; 8], hi: &[ProjectivePoint; 8], k: &Scalar) -> ProjectivePoint {
+    let limbs = scalar_limbs(k);
+    let (na, la) = wnaf5_limbs([limbs[0], limbs[1], 0, 0, 0]);
+    let (nb, lb) = wnaf5_limbs([limbs[2], limbs[3], 0, 0, 0]);
+    let mut acc = ProjectivePoint::IDENTITY;
+    // Until the first digit is added `acc` is the identity: skip doubling it.
+    let mut started = false;
+    for i in (0..la.max(lb)).rev() {
+        if started {
+            acc = acc.double();
+        }
+        for (naf, odd) in [(&na, lo), (&nb, hi)] {
+            let d = naf[i];
+            if d > 0 {
+                acc += odd[(d >> 1) as usize];
+                started = true;
+            } else if d < 0 {
+                acc -= odd[((-d) >> 1) as usize];
+                started = true;
+            }
+        }
+    }
+    acc
+}
+
 /// A verifying key with its per-key work done once: the odd multiples
 /// `Q, 3Q, .., 15Q` that [`verify_prehash`] would otherwise build on every
-/// call (one doubling and seven additions).
+/// call (one doubling and seven additions), and, from its first verification
+/// on, the odd multiples of `2^128 · Q`, which halve the doublings of every
+/// verification after that (see [`verify_prehash_prepared`]).
 ///
 /// For callers that verify many signatures under the same key and already
 /// keep the decoded key, for example in a cache keyed by the key's exact
 /// encoded bytes: keep a `PreparedKey` there instead (made with [`Self::new`]
 /// or, straight from the bytes, [`Self::from_sec1_bytes`]) and call
 /// [`verify_prehash_prepared`]. It holds only public values and owns them
-/// all: about 840 bytes (the 72-byte key and eight 96-byte projective
-/// points), `Send + Sync`, and a clone is a plain copy of those bytes (put it
-/// in an `Arc` to share one without copying).
+/// all: about 850 bytes (the 72-byte key and eight 96-byte projective
+/// points), plus 768 bytes on the heap once it has verified a signature;
+/// `Send + Sync`, and a clone copies those bytes (put it in an `Arc` to share
+/// one without copying).
 #[derive(Clone)]
 pub struct PreparedKey {
     key: VerifyingKey,
     odd: [ProjectivePoint; 8],
+    /// The odd multiples of `2^128 · Q`, made on the first verification.
+    /// Boxed so a key that is only decoded, never verified under, stays small.
+    odd_hi: OnceLock<Box<[ProjectivePoint; 8]>>,
 }
 
 impl PreparedKey {
     /// Prepare `key` for [`verify_prehash_prepared`].
     pub fn new(key: &VerifyingKey) -> Self {
         let q = ProjectivePoint::from(*key.as_affine());
-        Self { key: *key, odd: odd_multiples(&q) }
+        Self { key: *key, odd: odd_multiples(&q), odd_hi: OnceLock::new() }
+    }
+
+    /// The odd multiples of `2^128 · Q`, made once (128 doublings, one more
+    /// and seven additions): about what one verification saves, so the first
+    /// verification costs what it did and every later one about half less.
+    fn odd_hi(&self) -> &[ProjectivePoint; 8] {
+        self.odd_hi.get_or_init(|| Box::new(odd_multiples(&shift_split(&self.odd[0]))))
     }
 
     /// Decode a SEC1-encoded key and prepare it: exactly the keys
@@ -305,14 +393,19 @@ impl From<&VerifyingKey> for PreparedKey {
     }
 }
 
-/// The verification itself, given the odd multiples of the key.
-fn verify_with_odd(odd: &[ProjectivePoint; 8], prehash: &[u8; 32], sig: &Signature) -> Result<(), Error> {
+/// The verification itself, given how to form the key's term `u2 · Q`.
+#[inline(always)]
+fn verify_with(
+    key_term: impl FnOnce(&Scalar) -> ProjectivePoint,
+    prehash: &[u8; 32],
+    sig: &Signature,
+) -> Result<(), Error> {
     let z = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(*prehash));
     let (r, s) = sig.split_scalars();
     let s_inv = *s.invert_vartime();
     let u1 = z * s_inv;
     let u2 = *r * s_inv;
-    let x = (mul_by_generator(&u1) + mul_odd_vartime(odd, &u2)).to_affine().x();
+    let x = (mul_by_generator(&u1) + key_term(&u2)).to_affine().x();
     if *r == <Scalar as Reduce<U256>>::reduce_bytes(&x) {
         Ok(())
     } else {
@@ -328,13 +421,17 @@ fn verify_with_odd(odd: &[ProjectivePoint; 8], prehash: &[u8; 32], sig: &Signatu
 /// themselves.
 pub fn verify_prehash(key: &VerifyingKey, prehash: &[u8; 32], sig: &Signature) -> Result<(), Error> {
     let q = ProjectivePoint::from(*key.as_affine());
-    verify_with_odd(&odd_multiples(&q), prehash, sig)
+    let odd = odd_multiples(&q);
+    verify_with(|u2| mul_odd_vartime(&odd, u2), prehash, sig)
 }
 
 /// [`verify_prehash`] under a [`PreparedKey`]: the same verdict and the same
-/// error for every input, without rebuilding the key's odd multiples.
+/// error for every input, without rebuilding the key's odd multiples, and with
+/// `u2 · Q` formed from the two 128-bit halves of `u2` (half the doublings;
+/// the tables for the upper half are made on the key's first verification).
 pub fn verify_prehash_prepared(key: &PreparedKey, prehash: &[u8; 32], sig: &Signature) -> Result<(), Error> {
-    verify_with_odd(&key.odd, prehash, sig)
+    let hi = key.odd_hi();
+    verify_with(|u2| mul_split_vartime(&key.odd, hi, u2), prehash, sig)
 }
 
 #[cfg(test)]
@@ -530,6 +627,119 @@ mod tests {
                 assert!(same(mul_vartime(&p, &k), p * k));
             }
         }
+    }
+
+    /// The split multiply is the point times the scalar: for every edge
+    /// scalar (powers of two around bit 128 included, where the two halves
+    /// meet), for scalars with an empty half, and for random ones.
+    #[test]
+    fn the_split_multiply_is_the_point_times_the_scalar() {
+        let mut rng = Rng(0x94D0_49BB_1331_11EB);
+        let two128 = {
+            let mut t = Scalar::ONE;
+            for _ in 0..SPLIT {
+                t = t + t;
+            }
+            t
+        };
+        let mut scalars = edge_scalars();
+        for _ in 0..200 {
+            let a = rng.scalar();
+            // Only the low half, only the high half, and both.
+            let lo = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from({
+                let mut b = a.to_repr();
+                b[..16].fill(0);
+                b
+            }));
+            let hi = a - lo;
+            scalars.extend([a, lo, hi, lo + two128, hi - Scalar::ONE, two128 * Scalar::from(rng.next())]);
+        }
+        let points = [
+            ProjectivePoint::GENERATOR,
+            ProjectivePoint::GENERATOR * rng.scalar(),
+            mul_by_generator(&rng.scalar()),
+            ProjectivePoint::IDENTITY,
+        ];
+        for p in points {
+            let lo = odd_multiples(&p);
+            let hi = odd_multiples(&shift_split(&p));
+            assert!(same(shift_split(&p), p * two128));
+            for k in &scalars {
+                assert!(same(mul_split_vartime(&lo, &hi, k), p * *k), "k = {k:?}");
+                assert!(same(mul_split_vartime(&lo, &hi, k), mul_odd_vartime(&lo, k)));
+            }
+        }
+        for _ in 0..500 {
+            let p = mul_by_generator(&rng.scalar());
+            let k = rng.scalar();
+            let (lo, hi) = (odd_multiples(&p), odd_multiples(&shift_split(&p)));
+            assert!(same(mul_split_vartime(&lo, &hi, &k), p * k));
+        }
+        // A prepared key's upper table is the odd multiples of 2^128 Q.
+        let sk = SigningKey::from_bytes(&FieldBytes::from([9u8; 32])).unwrap();
+        let prepared = PreparedKey::new(sk.verifying_key());
+        let q = ProjectivePoint::from(*sk.verifying_key().as_affine());
+        for (i, p) in prepared.odd_hi().iter().enumerate() {
+            assert!(same(*p, q * (two128 * Scalar::from(2 * i as u64 + 1))), "entry {i}");
+        }
+    }
+
+    /// The prepared verify, before and after its upper table exists, on a
+    /// clone made before and one made after, agrees with the plain verify and
+    /// with `p256` on the high-s twin, edge-valued and arbitrary signatures.
+    #[test]
+    fn the_split_prepared_verify_agrees_with_p256() {
+        let mut rng = Rng(0xBF58_476D_1CE4_E5B9);
+        let (mut accepted, mut refused) = (0u32, 0u32);
+        for _ in 0..60 {
+            let sk = loop {
+                if let Ok(k) = SigningKey::from_bytes(&FieldBytes::from(rng.bytes32())) {
+                    break k;
+                }
+            };
+            let vk = *sk.verifying_key();
+            let fresh = PreparedKey::new(&vk);
+            let early_clone = fresh.clone();
+            let mut cases = Vec::new();
+            for j in 0..8 {
+                let h = rng.bytes32();
+                let sig: Signature = sk.sign_prehash(&h).unwrap();
+                let (r, s) = sig.split_scalars();
+                cases.push((h, sig));
+                if let Ok(high) = Signature::from_scalars(*r, -*s) {
+                    cases.push((h, high));
+                }
+                let mut h2 = h;
+                h2[j] ^= 1;
+                cases.push((h2, sig));
+                // r and s at the edges of their range.
+                for (er, es) in [(-Scalar::ONE, *s), (*r, -Scalar::ONE), (Scalar::ONE, Scalar::ONE)] {
+                    if let Ok(e) = Signature::from_scalars(er, es) {
+                        cases.push((h, e));
+                    }
+                }
+                let mut raw = [0u8; 64];
+                raw[..32].copy_from_slice(&rng.bytes32());
+                raw[32..].copy_from_slice(&rng.bytes32());
+                if let Ok(any) = Signature::from_slice(&raw) {
+                    cases.push((h, any));
+                }
+            }
+            for (h, sig) in &cases {
+                let want = vk.verify_prehash(h, sig).is_ok();
+                assert_eq!(verify_prehash(&vk, h, sig).is_ok(), want);
+                assert_eq!(verify_prehash_prepared(&fresh, h, sig).is_ok(), want);
+                assert_eq!(verify_prehash_prepared(&early_clone, h, sig).is_ok(), want);
+                assert_eq!(verify_prehash_prepared(&fresh.clone(), h, sig).is_ok(), want);
+                if want {
+                    accepted += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+        assert!(accepted >= 900, "accepted {accepted}");
+        assert!(refused >= 1_000, "refused {refused}");
     }
 
     /// One prepared key reused for many signatures, good and bad, gives the

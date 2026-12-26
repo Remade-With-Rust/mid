@@ -23,7 +23,7 @@ kms-types = { path = "../kms-types", version = "0.3.0" }
 # - prehash verify (`PrehashVerifier` trait) is in the default ecdsa surface.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 # ECDSA verification with a precomputed generator table (verify only; see the crate).
-mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.1" }
+mata-ecdsa = { path = "../mata-ecdsa", version = "0.1.2" }
 # did:mata:<base58(compressed pubkey)> — the key ↔ DID binding for genesis.
 bs58 = "0.5"
 # Roster v2 (ADR 0017 §5): the verify-only ML-DSA-87 + P-384 pair and SLH-DSA

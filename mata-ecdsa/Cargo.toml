@@ -1,19 +1,24 @@
 [package]
 name = "mata-ecdsa"
-version = "0.1.1"
+version = "0.1.2"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/mid"
 edition = "2021"
-description = "ECDSA P-256 verification with a precomputed table for the curve's fixed generator. Verification only: every input is public, so the variable-time table is safe there; signing is untouched and stays in p256's constant-time code."
+description = "ECDSA P-256 verification with a precomputed table for the curve's fixed generator. Verification tables for public inputs, plus a separate constant-time fixed-base module for secret scalars (RFC 6979 signing, public keys)."
 
 [lib]
 crate-type = ["rlib"]
 
 [dependencies]
 # The same curve arithmetic every MATA verifier already uses. Nothing here
-# reimplements field or point math: this crate only changes HOW the
-# generator multiple in a verification is formed.
+# reimplements field or point math: this crate only changes HOW a generator
+# multiple is formed, in a verification (public inputs, variable time) and in
+# `fixed_base` (secret scalars, constant time).
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# RFC 6979 nonces for `fixed_base::sign_prehash_rfc6979`: the same rfc6979 and
+# sha2 that p256's own signing uses (already in the tree through ecdsa 0.16).
+rfc6979 = "0.4"
+sha2 = { version = "0.10", default-features = false }
 # P-384 verification (`p384_verify`), for the ECDSA half of the post-quantum
 # pair signatures. `alloc` gives `primeorder` its batch inversion, which makes
 # the affine tables in one inversion.

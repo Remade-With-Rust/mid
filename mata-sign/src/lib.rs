@@ -282,10 +282,17 @@ pub fn sign_statement(
             snapshot.current_verification_method.controller, snapshot.did
         )));
     }
-    if !head_vm_ids(snapshot)
-        .iter()
-        .any(|id| id == &snapshot.current_verification_method.id)
-    {
+    // The whole method (id, type, controller, key), as every verifier checks
+    // it (`mid_verify::checks::check_current_vm_in_head`) and as the issuer
+    // does: an id in the roster carrying another key or type would sign a
+    // token that every relying party refuses.
+    let current = &snapshot.current_verification_method;
+    if !head_vms(snapshot).iter().any(|vm| {
+        vm.id == current.id
+            && vm.public_key_multibase == current.public_key_multibase
+            && vm.vm_type == current.vm_type
+            && vm.controller == current.controller
+    }) {
         return Err(SignError::InconsistentSnapshot(format!(
             "signer VM {} not in head roster",
             snapshot.current_verification_method.id
@@ -419,16 +426,11 @@ pub fn sign_single_device(
     sign_statement(input, &snapshot, signer, iat)
 }
 
-/// Verification-method IDs in the head roster (last chain entry, or genesis).
-fn head_vm_ids(snapshot: &IdentitySnapshot) -> Vec<String> {
+/// The verification methods of the head roster (last chain entry, or genesis).
+fn head_vms(snapshot: &IdentitySnapshot) -> &[VerificationMethod] {
     match snapshot.roster_chain.last() {
-        Some(head) => head.verification_methods.iter().map(|vm| vm.id.clone()).collect(),
-        None => snapshot
-            .genesis_roster
-            .verification_methods
-            .iter()
-            .map(|vm| vm.id.clone())
-            .collect(),
+        Some(head) => &head.verification_methods,
+        None => &snapshot.genesis_roster.verification_methods,
     }
 }
 

@@ -57,9 +57,127 @@ pub fn canonicalize_for_signing_unsigned(doc: &DidDocument) -> Result<Vec<u8>, C
     // exactly the clone-and-strip form, without copying every key and string
     // of the document first). `unsigned_view_covers_every_field` fails if a
     // field is added to `DidDocument` and not here.
+    //
+    // Written straight out (see `write_unsigned`); serde_jcs, which buffers
+    // every object entry and sorts them at run time, stays as the general
+    // path should the direct writer ever report an error.
+    let mut out = Vec::with_capacity(1024);
+    if write_unsigned(doc, &mut out).is_ok() {
+        return Ok(out);
+    }
+    jcs_unsigned(doc)
+}
+
+/// The signing form through serde_jcs: the reference [`write_unsigned`] is
+/// pinned against, and its fallback.
+fn jcs_unsigned(doc: &DidDocument) -> Result<Vec<u8>, CanonicalizeError> {
     serde_jcs::to_string(&UnsignedView::of(doc))
         .map(String::into_bytes)
         .map_err(|e| CanonicalizeError::Serialize(e.to_string()))
+}
+
+/// The RFC 8785 form of [`UnsignedView`], written directly.
+///
+/// Every key is a fixed ASCII name, so the order JCS sorts them into (by
+/// UTF-16 code units, here plain byte order) is fixed and is written here by
+/// hand:
+///
+/// - document: `controller < id < pkiVersion < service < updated <
+///   verificationMethod < version` (`service` only when non-empty, as the view
+///   skips it);
+/// - method: `expires < id < publicKeyJwk < purpose < scope < type`
+///   (`expires` and `scope` only when present);
+/// - key: `crv < kty < x < y`; service: `id < serviceEndpoint < type`.
+///
+/// Strings, and the two timestamps (chrono's own `Serialize`, a string), go
+/// through serde_json's serializer with its default escaper, the one serde_jcs
+/// also uses: only `"`, `\` and the C0 controls are escaped (the named
+/// escapes, otherwise `\u00xx` in lower case), every other character is
+/// written as itself. The integers are `u32`, written in decimal by both.
+/// Byte-identical to [`jcs_unsigned`] for every document; pinned by
+/// `the_direct_writer_is_byte_identical_to_serde_jcs`. Every struct is
+/// destructured, so a new field is a compile error here.
+fn write_unsigned(doc: &DidDocument, out: &mut Vec<u8>) -> Result<(), serde_json::Error> {
+    use crate::did::{ServiceEndpoint, VerificationMethod};
+    use crate::JwkPublicKey;
+    use std::io::Write as _;
+
+    let DidDocument {
+        id,
+        controller,
+        version,
+        updated,
+        pki_version,
+        verification_method,
+        service,
+        proof: _,
+        mata_attestation: _,
+    } = doc;
+    out.extend_from_slice(b"{\"controller\":");
+    serde_json::to_writer(&mut *out, controller)?;
+    out.extend_from_slice(b",\"id\":");
+    serde_json::to_writer(&mut *out, id)?;
+    let _ = write!(out, ",\"pkiVersion\":{pki_version}");
+    if !service.is_empty() {
+        out.extend_from_slice(b",\"service\":[");
+        for (i, s) in service.iter().enumerate() {
+            let ServiceEndpoint { id, type_, service_endpoint } = s;
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"id\":");
+            serde_json::to_writer(&mut *out, id)?;
+            out.extend_from_slice(b",\"serviceEndpoint\":");
+            serde_json::to_writer(&mut *out, service_endpoint)?;
+            out.extend_from_slice(b",\"type\":");
+            serde_json::to_writer(&mut *out, type_)?;
+            out.push(b'}');
+        }
+        out.push(b']');
+    }
+    out.extend_from_slice(b",\"updated\":");
+    serde_json::to_writer(&mut *out, updated)?;
+    out.extend_from_slice(b",\"verificationMethod\":[");
+    for (i, vm) in verification_method.iter().enumerate() {
+        let VerificationMethod { id, type_, public_key_jwk, purpose, scope, expires } = vm;
+        let JwkPublicKey { kty, crv, x, y } = public_key_jwk;
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'{');
+        if let Some(expires) = expires {
+            out.extend_from_slice(b"\"expires\":");
+            serde_json::to_writer(&mut *out, expires)?;
+            out.push(b',');
+        }
+        out.extend_from_slice(b"\"id\":");
+        serde_json::to_writer(&mut *out, id)?;
+        out.extend_from_slice(b",\"publicKeyJwk\":{\"crv\":");
+        serde_json::to_writer(&mut *out, crv)?;
+        out.extend_from_slice(b",\"kty\":");
+        serde_json::to_writer(&mut *out, kty)?;
+        out.extend_from_slice(b",\"x\":");
+        serde_json::to_writer(&mut *out, x)?;
+        out.extend_from_slice(b",\"y\":");
+        serde_json::to_writer(&mut *out, y)?;
+        out.extend_from_slice(b"},\"purpose\":[");
+        for (j, p) in purpose.iter().enumerate() {
+            if j > 0 {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut *out, p)?;
+        }
+        out.push(b']');
+        if let Some(scope) = scope {
+            out.extend_from_slice(b",\"scope\":");
+            serde_json::to_writer(&mut *out, scope)?;
+        }
+        out.extend_from_slice(b",\"type\":");
+        serde_json::to_writer(&mut *out, type_)?;
+        out.push(b'}');
+    }
+    let _ = write!(out, "],\"version\":{version}}}");
+    Ok(())
 }
 
 /// [`DidDocument`] minus its two signature fields, by reference.
@@ -190,6 +308,119 @@ mod tests {
                 None
             },
             mata_attestation: None,
+        }
+    }
+
+    /// Strings that exercise every escaping rule: each C0 control, `"`, `\\`,
+    /// DEL, `/`, U+2028/9, non-ASCII and astral characters, and the empty
+    /// string.
+    fn awkward_strings() -> Vec<String> {
+        let mut v: Vec<String> = (0u32..0x80).map(|c| format!("a{}b", char::from_u32(c).unwrap())).collect();
+        v.extend(
+            [
+                "",
+                "#root",
+                "quote\"back\\slash/",
+                "\u{e9} \u{fc} \u{df} \u{4e2d}\u{6587} \u{1f980} \u{10ffff}",
+                "\u{2028}\u{2029}\u{7f}\u{80}\u{ff}\u{fffd}\u{feff}",
+                "did:mata:11111111-1111-1111-1111-111111111111",
+                "EcdsaSecp256r1VerificationKey2019",
+            ]
+            .map(String::from),
+        );
+        v
+    }
+
+    /// A document built from `seed`: 0 to 3 methods with `expires` and
+    /// `scope` each present or absent, 0 to 2 services, every string drawn
+    /// from [`awkward_strings`], timestamps with and without fractional
+    /// seconds (a leap second among them), and edge versions.
+    fn generated_doc(seed: u64, texts: &[String]) -> DidDocument {
+        use crate::did::{MataAttestation, ServiceEndpoint};
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let text = |n: u64| texts[(n % texts.len() as u64) as usize].clone();
+        let times = [
+            DateTime::<Utc>::from_timestamp(0, 0).unwrap(),
+            DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
+            DateTime::<Utc>::from_timestamp(1_700_000_000, 123_000_000).unwrap(),
+            DateTime::<Utc>::from_timestamp(1_700_000_001, 456_789).unwrap(),
+            DateTime::<Utc>::from_timestamp(1_700_000_002, 1).unwrap(),
+            // A leap second (nanoseconds past one billion).
+            DateTime::<Utc>::from_timestamp(1_483_228_799, 1_500_000_000).unwrap(),
+            DateTime::<Utc>::from_timestamp(-62_135_596_800, 0).unwrap(),
+            DateTime::<Utc>::from_timestamp(253_402_300_799, 999_999_999).unwrap(),
+        ];
+        let versions = [0u32, 1, 2, 9, 10, 99, 1_000_000, u32::MAX - 1, u32::MAX];
+        let n_vm = (next() % 4) as usize;
+        let verification_method = (0..n_vm)
+            .map(|_| {
+                let r = next();
+                VerificationMethod {
+                    id: text(next()),
+                    type_: text(next()),
+                    public_key_jwk: JwkPublicKey { kty: text(next()), crv: text(next()), x: text(next()), y: text(next()) },
+                    purpose: (0..(r % 4)).map(|_| text(next())).collect(),
+                    scope: if r & 0x10 != 0 { Some(text(next())) } else { None },
+                    expires: if r & 0x20 != 0 { Some(times[(next() % times.len() as u64) as usize]) } else { None },
+                }
+            })
+            .collect();
+        let service = (0..(next() % 3))
+            .map(|_| ServiceEndpoint { id: text(next()), type_: text(next()), service_endpoint: text(next()) })
+            .collect();
+        let updated = times[(next() % times.len() as u64) as usize];
+        let with_extras = next() & 1 == 1;
+        DidDocument {
+            id: text(next()),
+            controller: text(next()),
+            version: versions[(next() % versions.len() as u64) as usize],
+            updated,
+            pki_version: versions[(next() % versions.len() as u64) as usize],
+            verification_method,
+            service,
+            proof: with_extras.then(|| DidProof { type_: text(1), verification_method: text(2), signature: text(3) }),
+            mata_attestation: with_extras.then(|| MataAttestation {
+                issuer: text(4),
+                issued: updated,
+                expires: updated,
+                kid: text(5),
+                signature: text(6),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_direct_writer_is_byte_identical_to_serde_jcs() {
+        let texts = awkward_strings();
+        let mut shapes = std::collections::HashSet::new();
+        for seed in 0..6_000u64 {
+            let doc = generated_doc(seed, &texts);
+            shapes.insert((doc.verification_method.len(), doc.service.len()));
+            let want = jcs_unsigned(&doc).unwrap();
+            let mut got = Vec::new();
+            write_unsigned(&doc, &mut got).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&got),
+                String::from_utf8_lossy(&want),
+                "seed {seed}"
+            );
+            assert_eq!(got, want, "seed {seed}");
+            assert_eq!(canonicalize_for_signing_unsigned(&doc).unwrap(), want);
+        }
+        // Every method count 0..=3 and service count 0..=2 was generated.
+        assert_eq!(shapes.len(), 12, "{shapes:?}");
+        // The fixtures, too.
+        for with_proof in [false, true] {
+            let doc = fixture_doc(with_proof);
+            let mut got = Vec::new();
+            write_unsigned(&doc, &mut got).unwrap();
+            assert_eq!(got, jcs_unsigned(&doc).unwrap());
         }
     }
 
